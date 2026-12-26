@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""venus-powerkey: power-key gesture daemon for the Xiaomi 11 running Linux.
+
+Short press  (< LONG_MS)  : toggle display on/off
+Long press   (>= LONG_MS) : open the desktop power menu / dialog
+
+Reads KEY_POWER straight from the pmic_pwrkey evdev node (logind has
+HandlePowerKey=ignore because the DT has no PSCI node and a real poweroff
+ends in a reset).  Actions are dispatched to the logged-in desktop user.
+
+Notes:
+- The GNOME power-button action must be 'nothing' (gsd-power would otherwise
+  open its own 60 s auto-confirm power dialog on the same key press):
+      gsettings set org.gnome.settings-daemon.plugins.power power-button-action nothing
+- Logging goes to a plain file (never to journald/stderr): a blocking log
+  write must never stall the key handling.
+"""
+import glob
+import os
+import re
+import select
+import struct
+import subprocess
+import time
+
+LONG_MS = 1500
+MENU_DELAY_AFTER_WAKE = 0.35
+EV_KEY = 1
+KEY_POWER = 116
+EVENT_FMT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+USER = "venus"
+UID = 1000
+LOG_FILE = "/run/venus-powerkey.log"
+SUSPEND_STATS = "/sys/power/suspend_stats/success"
+WAKE_IGNORE_SECONDS = 1.5
+
+
+def log(msg):
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def suspend_success_count():
+    try:
+        with open(SUSPEND_STATS) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return -1
+
+
+def find_event_node():
+    """Locate the event node whose device name is pmic_pwrkey."""
+    for dev in sorted(glob.glob("/sys/class/input/event*")):
+        try:
+            with open(os.path.join(dev, "device", "name")) as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        if name == "pmic_pwrkey":
+            return "/dev/input/" + os.path.basename(dev)
+    return None
+
+
+def user_env():
+    env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = "/run/user/%d" % UID
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/%d/bus" % UID
+    env["DISPLAY"] = ":0"
+    env["XAUTHORITY"] = "/home/%s/.Xauthority" % USER
+    env["HOME"] = "/home/%s" % USER
+    env["USER"] = USER
+    return env
+
+
+def run_as_user(argv, timeout=5):
+    cmd = ["runuser", "-u", USER, "--"] + argv
+    try:
+        r = subprocess.run(cmd, env=user_env(), capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except Exception as e:  # noqa: BLE001
+        return 1, "", str(e)
+
+
+def session_kind():
+    try:
+        out = subprocess.run(["pgrep", "-u", USER, "-x", "gnome-shell"], capture_output=True, text=True).stdout
+        if out.strip():
+            return "gnome"
+        out = subprocess.run(["pgrep", "-u", USER, "-x", "xfce4-session"], capture_output=True, text=True).stdout
+        if out.strip():
+            return "xfce"
+    except Exception:  # noqa: BLE001
+        pass
+    return "none"
+
+
+def x11_display_on():
+    rc, out, _ = run_as_user(["xset", "q"])
+    if rc != 0:
+        return None
+    m = re.search(r"Monitor is (\w+)", out)
+    if not m:
+        return None
+    return m.group(1).lower() == "on"
+
+
+def backlight_path():
+    for d in glob.glob("/sys/class/backlight/*"):
+        if os.path.exists(os.path.join(d, "bl_power")):
+            return d
+    return None
+
+
+def screen_is_on():
+    bl = backlight_path()
+    if bl:
+        try:
+            with open(os.path.join(bl, "bl_power")) as f:
+                return f.read().strip() == "0"
+        except OSError:
+            pass
+    return x11_display_on()
+
+
+def toggle_screen_x11(was_on):
+    if was_on:
+        run_as_user(["xset", "dpms", "force", "off"])
+    else:
+        run_as_user(["xset", "dpms", "force", "on"])
+
+
+def toggle_screen_wayland(was_on):
+    # GNOME Wayland has no DPMS toggle over D-Bus; use the panel backlight
+    # (bl_power: 0 = on, 4 = powerdown) which blanks the display instantly.
+    bl = backlight_path()
+    if bl:
+        try:
+            with open(os.path.join(bl, "bl_power"), "w") as f:
+                f.write("4" if was_on else "0")
+            return
+        except OSError as e:
+            log("bl_power write failed: %s" % e)
+    log("no backlight node, cannot toggle display")
+
+
+def toggle_screen(kind, was_on):
+    if kind == "xfce":
+        toggle_screen_x11(was_on)
+    else:
+        toggle_screen_wayland(was_on)
+
+
+def try_shell_power_menu():
+    """Ask the GNOME Shell power-menu extension to show its overlay."""
+    bus = "unix:path=/run/user/%d/bus" % UID
+    cmd = [
+        "runuser", "-u", USER, "--", "/usr/bin/env",
+        "XDG_RUNTIME_DIR=/run/user/%d" % UID,
+        "DBUS_SESSION_BUS_ADDRESS=%s" % bus,
+        "/usr/bin/gdbus", "call",
+        "--address", bus,
+        "--dest", "org.venus.PowerMenu",
+        "--object-path", "/org/venus/PowerMenu",
+        "--method", "org.venus.PowerMenu.Open",
+    ]
+    try:
+        r = subprocess.run(cmd, env=user_env(), capture_output=True,
+                           text=True, timeout=3)
+        if r.returncode == 0:
+            log("power menu opened via shell extension")
+            return True
+        log("shell power menu unavailable: %s" % (r.stderr.strip() or r.returncode))
+    except Exception as e:  # noqa: BLE001
+        log("shell power menu call failed: %s" % e)
+    return False
+
+
+def show_power_menu(kind):
+    if kind == "gnome":
+        if try_shell_power_menu():
+            return
+        # Fallback: launch our older large touch-friendly GTK dialog
+        # (restart / shut down / cancel) on the Wayland session.  Gtk.Application
+        # is single-instance, so repeated long presses just present the window.
+        env = user_env()
+        env.pop("DISPLAY", None)
+        env["WAYLAND_DISPLAY"] = "wayland-0"
+        env["GDK_BACKEND"] = "wayland"
+        try:
+            subprocess.Popen(
+                ["runuser", "-u", USER, "--", "/usr/bin/python3",
+                 "/usr/local/bin/venus-power-menu"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except Exception as e:  # noqa: BLE001
+            log("power menu launch failed: %s" % e)
+    else:
+        run_as_user(["xfce4-session-logout"])
+
+
+def main():
+    open(LOG_FILE, "w").close()
+    node = None
+    while node is None:
+        node = find_event_node()
+        if node is None:
+            time.sleep(1)
+    log("using %s" % node)
+    fd = os.open(node, os.O_RDONLY)
+    pressed_at = None
+    long_fired = False
+    pending_menu = None
+    was_on = True
+    # When the power key wakes the system from s2idle, the same press/release
+    # pair is still queued in evdev after resume.  Without this guard the
+    # "short press toggles screen" handler would immediately blank the screen
+    # again.  Detect the wake via suspend_stats.success and swallow that one
+    # key pair.
+    last_suspend_count = suspend_success_count()
+    skip_until_release = False
+    skip_deadline = 0.0
+    while True:
+        now = time.monotonic()
+        cnt = suspend_success_count()
+        if cnt >= 0 and last_suspend_count >= 0 and cnt > last_suspend_count:
+            log("resumed from suspend (%d -> %d); ignoring wake power key" %
+                (last_suspend_count, cnt))
+            skip_until_release = True
+            skip_deadline = now + WAKE_IGNORE_SECONDS
+            pending_menu = None
+        if cnt >= 0:
+            last_suspend_count = cnt
+        if skip_until_release and now > skip_deadline:
+            skip_until_release = False
+            log("wake-key ignore window expired")
+        # Idle: block for up to 0.5 s instead of waking 20 times a second.
+        # While the key is held, time out exactly at the long-press mark; a
+        # queued post-wake menu also gets its own deadline.
+        if pressed_at is not None and not long_fired:
+            timeout = max(0.0, LONG_MS / 1000.0 - (now - pressed_at))
+        else:
+            timeout = 0.5
+        if pending_menu is not None:
+            timeout = min(timeout, max(0.0, pending_menu[0] - now))
+        try:
+            r, _, _ = select.select([fd], [], [], timeout)
+        except InterruptedError:
+            continue
+        now = time.monotonic()
+        cnt = suspend_success_count()
+        if cnt >= 0 and last_suspend_count >= 0 and cnt > last_suspend_count:
+            log("resumed from suspend (%d -> %d); ignoring wake power key" %
+                (last_suspend_count, cnt))
+            skip_until_release = True
+            skip_deadline = now + WAKE_IGNORE_SECONDS
+            pending_menu = None
+        if cnt >= 0:
+            last_suspend_count = cnt
+        if skip_until_release and now > skip_deadline:
+            skip_until_release = False
+            log("wake-key ignore window expired")
+        if not r:
+            if pressed_at is not None and not long_fired and (now - pressed_at) * 1000 >= LONG_MS:
+                long_fired = True
+                kind = session_kind()
+                if not was_on:
+                    # Long press while the screen is off: wake first, then open
+                    # the power menu once the lock screen/Shell is composited.
+                    log("long press while off -> wake (%s), menu queued" % kind)
+                    toggle_screen(kind, False)
+                    pending_menu = (now + MENU_DELAY_AFTER_WAKE, kind)
+                else:
+                    log("long press -> power menu (%s)" % kind)
+                    show_power_menu(kind)
+            if pending_menu is not None and now >= pending_menu[0]:
+                kind = pending_menu[1]
+                pending_menu = None
+                log("delayed power menu after wake (%s)" % kind)
+                show_power_menu(kind)
+            continue
+        try:
+            data = os.read(fd, EVENT_SIZE * 16)
+        except OSError as e:
+            log("read error: %s" % e)
+            time.sleep(0.2)
+            continue
+        for i in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+            _, _, etype, code, value = struct.unpack(EVENT_FMT, data[i:i + EVENT_SIZE])
+            if etype != EV_KEY or code != KEY_POWER:
+                continue
+            if value == 1:
+                if skip_until_release:
+                    log("ignoring power key press after suspend wake")
+                    pressed_at = None
+                    long_fired = False
+                    pending_menu = None
+                    continue
+                pressed_at = time.monotonic()
+                long_fired = False
+                pending_menu = None
+                was_on = screen_is_on()
+                if was_on is None:
+                    was_on = True
+                log("press (screen on=%s)" % was_on)
+            elif value == 0:
+                if skip_until_release:
+                    skip_until_release = False
+                    pressed_at = None
+                    long_fired = False
+                    log("ignoring power key release after suspend wake")
+                    continue
+                if pressed_at is not None:
+                    if not long_fired:
+                        kind = session_kind()
+                        log("short press -> toggle screen (%s, was_on=%s)" % (kind, was_on))
+                        toggle_screen(kind, was_on)
+                        pending_menu = None
+                    pressed_at = None
+                    long_fired = False
+
+
+if __name__ == "__main__":
+    main()

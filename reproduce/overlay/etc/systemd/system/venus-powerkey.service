@@ -1,0 +1,15 @@
+[Unit]
+Description=Venus power key gesture daemon (short: screen toggle, long: power menu)
+After=multi-user.target systemd-logind.service
+ConditionPathExists=/dev/input
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/venus-powerkey
+Restart=always
+RestartSec=2
+StandardError=null
+StandardOutput=null
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,40 @@
+#!/bin/bash
+# Mirror main Digital PCM Volume to the RCV/second-speaker amp.
+#
+# Stock evidence: Xiaomi's audio-test-config sets both AMP PCM Gain and
+# RCV AMP PCM Gain to 18; mixer_paths_overlay_static.xml does the same for the
+# speaker path.  The vendor codec driver leaves both CS35L41 digital volumes at
+# 0 dB (raw 817) and the stock HAL has no per-speaker digital volume control.
+# So the stock balance policy is equal electrical drive; the physically smaller
+# top speaker is naturally quieter acoustically.
+#
+# ACP/ALSA only exposes one hardware volume element for this card; keep the
+# second CS35L41 at the same digital attenuation so the two speakers track
+# together across the whole slider range.
+set -u
+CARD=${CARD:-0}
+MAIN_NUMID=1
+RCV_NUMID=19
+
+read_main() {
+    amixer -c "$CARD" cget numid="$MAIN_NUMID" 2>/dev/null \
+        | sed -n 's/^  : values=//p' | head -n 1
+}
+
+sync_once() {
+    local raw
+    raw=$(read_main)
+    [ -n "$raw" ] || return 0
+    amixer -q -c "$CARD" cset numid="$RCV_NUMID" "$raw" >/dev/null 2>&1 || true
+}
+
+sync_once
+while true; do
+    alsactl monitor "hw:$CARD" 2>/dev/null | while IFS= read -r line; do
+        # Match only the main element, not our own RCV write event.
+        case "$line" in
+            *",Digital PCM Volume,"*VALUE*) sync_once ;;
+        esac
+    done
+    sleep 1
+done

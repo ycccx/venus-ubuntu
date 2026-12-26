@@ -1,0 +1,13 @@
+[Unit]
+Description=Venus Iris2 boot diagnostic snapshot (one-shot)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/venus-iris-bootcheck
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

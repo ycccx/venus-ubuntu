@@ -1,0 +1,10 @@
+--- a/src/libssc-common-private.h	2026-12-17 21:00:24.537160199 +0800
++++ b/src/libssc-common-private.h	2026-12-17 21:00:24.536337362 +0800
+@@ -71,6 +71,7 @@
+ 
+ #define SSC_STREAM_TYPE_CONTINUOUS			0
+ #define SSC_STREAM_TYPE_ON_CHANGE			1
++#define SSC_STREAM_TYPE_SINGLE_OUTPUT			2
+ 
+ typedef struct {
+ 	GMutex mutex;

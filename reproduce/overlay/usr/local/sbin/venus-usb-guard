@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""venus-usb-guard: keeps the phone usable as a USB device after the cable is pulled.
+
+Measured 2026-12-20 (USB-STATE-20261220.md): when the cable is pulled while the gadget is
+attached, the USB2 PHY/controller ends up in a state where the core believes it is connected
+and suspended (udc "default", link "Suspend") but no host can see the device.  Every later
+plug stays there, and so does a soft disconnect/connect of the gadget.  Only a full
+re-initialisation of the controller (unbind/bind of the dwc3 Qualcomm glue driver) brings it
+back: enumeration returns within 3 s, usb0 keeps its address, and the host / VM re-attach the
+device on their own.
+
+The guard polls the gadget state twice a second and logs every change.  It acts only on:
+  - cable pulled (VBUS gone for 1 s)  -> detach the gadget, so the core is not left
+                                         "connected and suspended" with no host;
+  - cable plugged (VBUS back)         -> attach the gadget; if the host has still not
+                                         enumerated it ENUM_TIMEOUT later, re-initialise
+                                         (at most MAX_REBINDS_PER_PLUG times per plug);
+  - stuck signature while powered (gadget "default"/"addressed" for STUCK_AFTER seconds)
+                                      -> re-initialise (rate limited).
+A charger without a host leaves the gadget "not attached", which is not the stuck signature;
+it costs one re-initialisation from the plug timer, nothing else.
+
+    venus-usb-guard             run the loop
+    venus-usb-guard --status    print one sample and the pause flag, then exit
+    venus-usb-guard --recover   run one re-initialisation now (acceptance test)
+
+Touching /run/venus-usb-guard.paused switches the guard to "log only" (experiments).
+"""
+import os
+import subprocess
+import sys
+import time
+
+UDC = "a600000.usb"
+UDC_DIR = "/sys/class/udc/" + UDC
+GADGET = "/sys/kernel/config/usb_gadget/g1"
+GLUE = "a6f8800.usb"
+GLUE_DRIVER = "/sys/bus/platform/drivers/dwc3-qcom-legacy"
+VBUS_NODES = (
+    "/sys/class/power_supply/ucsi-source-psy-pmic_glink.ucsi.01/online",
+    "/sys/class/power_supply/qcom-battmgr-usb/online",
+)
+PAUSE_FLAG = "/run/venus-usb-guard.paused"
+
+INTERVAL = 0.5
+ENUM_TIMEOUT = 15.0         # seconds after VBUS returned before a plug counts as failed
+MAX_REBINDS_PER_PLUG = 2
+STUCK_AFTER = 5.0           # seconds in the stuck signature before recovering
+STUCK_COOLDOWN = 60.0
+MAX_REBINDS_PER_HOUR = 10
+UNBOUND_TOLERANCE = 10.0    # seconds the controller may stay missing (someone else's test)
+STUCK_STATES = ("default", "addressed")
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def sh(cmd, timeout=20):
+    """Sysfs writes go through a child, so a call that hangs cannot pin the loop."""
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise OSError("'%s' failed: %s" % (cmd, (r.stderr or r.stdout).strip()[:200]))
+
+
+def sample():
+    """(vbus, udc_state, link, bound); vbus None = no reading, udc_state None = no controller."""
+    vals = [v for v in (read(node) for node in VBUS_NODES) if v in ("0", "1")]
+    vbus = None if not vals else ("1" in vals)
+    udc_state = read(UDC_DIR + "/state")
+    return (vbus, udc_state, read("/sys/kernel/debug/usb/%s/link_state" % UDC),
+            udc_state is not None and bool(read(GADGET + "/UDC")))
+
+
+def describe(s):
+    vbus, udc_state, link, bound = s
+    return "vbus=%s udc=%s link=%s gadget=%s" % (
+        "?" if vbus is None else int(vbus), udc_state or "-", link or "-",
+        "attached" if bound else "detached")
+
+
+def detach():
+    if read(GADGET + "/UDC"):
+        sh("echo '' > %s/UDC" % GADGET)
+
+
+def attach():
+    if read(UDC_DIR + "/state") is not None and not read(GADGET + "/UDC"):
+        sh("echo %s > %s/UDC" % (UDC, GADGET))
+
+
+def reinit():
+    """Detach the gadget, unbind and bind the controller's driver, attach the gadget again."""
+    detach()
+    time.sleep(1)
+    if read(UDC_DIR + "/state") is not None:
+        sh("echo %s > %s/unbind" % (GLUE, GLUE_DRIVER))
+        time.sleep(2)
+    sh("echo %s > %s/bind" % (GLUE, GLUE_DRIVER))
+    time.sleep(2)
+    attach()
+
+
+class Guard:
+    def __init__(self):
+        self.last = None
+        self.vbus = None           # debounced VBUS state
+        self.zero_streak = 0
+        self.udc_since = time.monotonic()
+        self.unbound_since = None
+        self.plug_deadline = None
+        self.plug_rebinds = 0
+        self.rebinds = []          # times of the re-initialisations in the last hour
+        self.rate_limited = False
+
+    def budget(self, now):
+        self.rebinds = [t for t in self.rebinds if now - t < 3600]
+        if len(self.rebinds) < MAX_REBINDS_PER_HOUR:
+            self.rate_limited = False
+            return True
+        if not self.rate_limited:
+            log("rate limit reached (%d re-initialisations in the last hour), not acting"
+                % MAX_REBINDS_PER_HOUR)
+            self.rate_limited = True
+        return False
+
+    def recover(self, now, reason):
+        log("RECOVER (%s): re-initialising the USB controller" % reason)
+        self.rebinds.append(now)
+        try:
+            t0 = time.monotonic()
+            reinit()
+            log("RECOVER done in %.1fs: %s" % (time.monotonic() - t0, describe(sample())))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("RECOVER failed: %s" % e)
+        # Judge the result only from now on; the states seen meanwhile were our own doing.
+        self.resync(time.monotonic())
+
+    def resync(self, now):
+        """Forget edges: the next samples are compared against the state right after an action."""
+        self.udc_since = now
+        self.last = sample()
+        self.unbound_since = None
+        self.plug_deadline = now + ENUM_TIMEOUT if self.last[0] else None
+
+    def cable_pulled(self, prev):
+        log("cable pulled (%s): detaching the gadget" % describe(prev))
+        try:
+            detach()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("detach failed: %s" % e)
+        self.plug_deadline = None
+
+    def cable_plugged(self, s):
+        log("cable plugged: %s" % describe(s))
+        self.plug_rebinds = 0
+        try:
+            attach()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("attach failed: %s" % e)
+
+    def controller_missing(self, now):
+        if self.unbound_since is None:
+            self.unbound_since = now
+        elif now - self.unbound_since >= UNBOUND_TOLERANCE and self.budget(now):
+            log("controller missing for %.0fs: binding %s" % (now - self.unbound_since, GLUE))
+            self.rebinds.append(now)
+            try:
+                sh("echo %s > %s/bind" % (GLUE, GLUE_DRIVER))
+                time.sleep(2)
+                attach()
+                log("controller back: %s" % describe(sample()))
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log("binding %s failed: %s" % (GLUE, e))
+            self.resync(time.monotonic())
+
+    def act(self, s, prev, now):
+        vbus, udc_state, _link, bound = s
+
+        # A "0" must be seen twice before it counts as pulled: a single bad reading
+        # must not disconnect a gadget that is working.  Edges need a known state before
+        # them; the first reading is a state, not an edge.
+        self.zero_streak = self.zero_streak + 1 if vbus is False else 0
+        pulled = self.zero_streak >= 2 and self.vbus is True
+        plugged = vbus is True and self.vbus is False
+        if self.vbus is None and vbus is not None:
+            self.vbus = vbus
+
+        if prev is None:
+            self.vbus = vbus
+            if vbus is False and udc_state == "not attached" and bound:
+                log("no VBUS at start (%s): detaching the gadget" % describe(s))
+                try:
+                    detach()
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    log("detach failed: %s" % e)
+                self.resync(now)
+            elif udc_state is None and vbus:
+                self.controller_missing(now)
+            return
+
+        self.vbus = False if pulled else (True if plugged else self.vbus)
+        if pulled:
+            self.cable_pulled(prev)
+            self.resync(now)
+            self.plug_deadline = None
+            return
+        if plugged:
+            self.cable_plugged(s)
+            self.resync(now)          # arms the plug timer
+            return
+        if udc_state is None:
+            if vbus:
+                self.controller_missing(now)
+            return
+
+        # Plug timer: nothing has enumerated the gadget since VBUS returned.
+        if self.plug_deadline is not None:
+            if udc_state == "configured":
+                log("enumerated %.1fs after VBUS returned"
+                    % (ENUM_TIMEOUT - (self.plug_deadline - now)))
+                self.plug_deadline = None
+            elif now >= self.plug_deadline:
+                self.plug_deadline = None
+                if self.plug_rebinds < MAX_REBINDS_PER_PLUG and self.budget(now):
+                    self.plug_rebinds += 1
+                    self.recover(now, "not enumerated %.0fs after VBUS returned, %s"
+                                 % (ENUM_TIMEOUT, describe(s)))
+                else:
+                    log("still not enumerated after %d re-initialisation(s): assuming no USB host"
+                        % self.plug_rebinds)
+            return
+
+        # Stuck signature without a plug in progress.
+        if (vbus and bound and udc_state in STUCK_STATES
+                and now - self.udc_since >= STUCK_AFTER
+                and (not self.rebinds or now - self.rebinds[-1] >= STUCK_COOLDOWN)
+                and self.budget(now)):
+            self.recover(now, "gadget %s for %.0fs, %s"
+                         % (udc_state, now - self.udc_since, describe(s)))
+
+    def run(self):
+        log("started; %s" % describe(sample()))
+        paused_reported = os.path.exists(PAUSE_FLAG)
+        while True:
+            now = time.monotonic()    # durations only: the wall clock jumps when time is set
+            s = sample()
+            prev = self.last
+            if s != prev:
+                log("state %s [%.0fs]" % (describe(s), now - self.udc_since))
+                self.udc_since = now
+                if s[1] is None:
+                    self.unbound_since = None
+            paused = os.path.exists(PAUSE_FLAG)
+            if paused != paused_reported:
+                log("pause flag %s: %s" % ("present" if paused else "removed",
+                                           "logging only" if paused else "acting again"))
+                paused_reported = paused
+                if not paused:
+                    prev = None       # resumed: no edge may be derived from the pause
+                    self.resync(now)
+            self.last = s
+            if not paused:
+                self.act(s, prev, now)
+            time.sleep(INTERVAL)
+
+
+def main():
+    if "--status" in sys.argv:
+        print("%s; paused=%s" % (describe(sample()), os.path.exists(PAUSE_FLAG)))
+        return 0
+    if "--recover" in sys.argv:
+        log("manual: %s" % describe(sample()))
+        Guard().recover(time.monotonic(), "manual request")
+        return 0
+    Guard().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

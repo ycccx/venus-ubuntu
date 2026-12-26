@@ -1,0 +1,25 @@
+From: Venus port work
+Subject: [PATCH] native: keep touch-mode TRUE on touchscreen-only devices without a tablet switch
+
+Xiaomi 11 (venus) is a phone: it has a touchscreen and no tablet-mode switch,
+but a Bluetooth keyboard exposing a mouse HID interface (and any Bluetooth
+mouse) makes has_pointer true.  Mutter then sets touch-mode=FALSE, which sets
+panel_orientation_managed=FALSE, releases the orientation sensor and resets
+the panel transform to normal.  Keep touch-mode TRUE on such devices so
+Mutter's native auto-rotation stays enabled with external keyboards/mice.
+
+--- a/src/backends/native/meta-seat-impl.c
++++ b/src/backends/native/meta-seat-impl.c
+@@ -1967,7 +1967,11 @@ update_touch_mode (MetaSeatImpl *seat_impl)
+    * assume touch-mode is mutually exclusive with pointers.
+    */
+   else
+-    touch_mode = !seat_impl->has_pointer;
++    /* Venus (Xiaomi 11): phone with touchscreen and no tablet-mode switch.
++     * Upstream equates touch-mode with "no pointer", so a Bluetooth mouse
++     * or a keyboard exposing a mouse HID interface disables panel
++     * auto-rotation.  Keep touch-mode TRUE so native auto-rotation works. */
++    touch_mode = TRUE;
+ 
+   if (seat_impl->touch_mode != touch_mode)
+     {

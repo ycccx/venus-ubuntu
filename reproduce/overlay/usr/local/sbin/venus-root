@@ -1,0 +1,4 @@
+venus-linux 1
+Persistent root of VenusLinux (Xiaomi Mi 11 "venus").  Ubuntu 26.04 + XFCE on the
+mainline kernel 7.2.6-sm8350.  The boot initramfs looks for this file: a partition
+without it is left alone.

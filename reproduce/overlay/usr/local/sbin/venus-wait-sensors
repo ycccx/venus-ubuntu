@@ -1,0 +1,26 @@
+#!/bin/bash
+# venus-wait-sensors: wait until SLPI sensors (accelerometer + light) are usable
+# before starting iio-sensor-proxy.
+#
+# On cold boot SLPI/ADSP firmware takes ~60 s to become ready after hexagonrpcd
+# starts. If iio-sensor-proxy runs its discovery earlier, the SSC accelerometer
+# discover fails fast and is never retried (only one driver is picked up per
+# udev "add" event), leaving HasAccelerometer=false and PanelOrientationManaged
+# stuck false until the service is manually restarted.
+#
+# This script polls ssccli until both sensors report a measurement, then exits.
+# It always returns 0 (also on timeout) so iio-sensor-proxy still starts and
+# does not block the boot.
+# Use the monotonic /proc/uptime clock: wall time can jump forward when NTP
+# syncs at boot (observed 2026-12-17: Sep 16 -> Dec 17 at ~24 s), which made
+# the old `date +%s` deadline expire immediately.
+uptime_s() { local u; read -r u _ < /proc/uptime; echo "${u%.*}"; }
+start=$(uptime_s)
+while [ $(( $(uptime_s) - start )) -lt 150 ]; do
+    if timeout 6 ssccli --sensor accelerometer 2>/dev/null | grep -q -m1 "Accelerometer sensor measurement" && \
+       timeout 6 ssccli --sensor light 2>/dev/null | grep -q -m1 "Light sensor measurement"; then
+        exit 0
+    fi
+    sleep 2
+done
+exit 0

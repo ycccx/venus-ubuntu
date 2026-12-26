@@ -1,0 +1,115 @@
+--- a/src/iio-sensor-proxy.c	2026-12-15 23:50:05.802533820 +0800
++++ b/src/iio-sensor-proxy.c
+@@ -54,11 +54,14 @@
+ 
+ 	/* Accelerometer */
+ 	OrientationUp previous_orientation;
++	OrientationUp pending_orientation;
++	gint64        pending_orientation_since;
+ 	Tilt          previous_tilt;
+ 
+ 	/* Light */
+ 	gdouble previous_level;
+ 	gboolean uses_lux;
++	guint   light_heartbeat_id;
+ 
+ 	/* Compass */
+ 	gdouble previous_heading;
+@@ -863,6 +866,10 @@
+ 	}
+ }
+ 
++/* Require an orientation candidate to remain stable for this long before
++ * switching, to avoid jitter while tilting the device.  150 ms (was 500 upstream,
++ * then 300): the phone takes long enough to roll that 500 felt sluggish.) */
++#define ORIENTATION_SETTLE_US (150 * 1000)
++
+ static void
+ accel_changed_func (SensorDevice *sensor_device,
+ 		    gpointer      readings_data,
+@@ -883,13 +890,28 @@
+ 					readings->scale);
+ 
+ 	if (data->previous_orientation != orientation) {
+-		OrientationUp tmp;
++		gint64 now = g_get_monotonic_time ();
+ 
+-		tmp = data->previous_orientation;
+-		data->previous_orientation = orientation;
+-		send_dbus_event (data, PROP_ACCELEROMETER_ORIENTATION);
+-		g_debug ("Emitted orientation changed: from %s to %s",
+-			 orientation_to_string (tmp),
++		if (data->pending_orientation != orientation) {
++			data->pending_orientation = orientation;
++			data->pending_orientation_since = now;
++			g_debug ("Orientation candidate: %s (waiting %d ms)",
++				 orientation_to_string (orientation),
++				 ORIENTATION_SETTLE_US / 1000);
++		} else if (now - data->pending_orientation_since >= ORIENTATION_SETTLE_US) {
++			OrientationUp tmp;
++
++			tmp = data->previous_orientation;
++			data->previous_orientation = orientation;
++			data->pending_orientation = ORIENTATION_UNDEFINED;
++			send_dbus_event (data, PROP_ACCELEROMETER_ORIENTATION);
++			g_debug ("Emitted orientation changed: from %s to %s",
++				 orientation_to_string (tmp),
++				 orientation_to_string (data->previous_orientation));
++		}
++	} else if (data->pending_orientation != ORIENTATION_UNDEFINED) {
++		data->pending_orientation = ORIENTATION_UNDEFINED;
++		g_debug ("Orientation candidate cancelled, staying at %s",
+ 			 orientation_to_string (data->previous_orientation));
+ 	}
+ 
+@@ -911,6 +933,32 @@
+ 	maybe_notify_sensor_startup_finished (data, DRIVER_TYPE_ACCEL);
+ }
+ 
++/* The SSC ambient light sensor is an on-change sensor: it reports once when
++ * enabled and then only when the light changes noticeably.  gnome-settings-daemon
++ * (gsd-power) feeds those events into a 0.1 Hz low-pass filter with a time
++ * constant of ~1.6 s; with events minutes apart the filter degenerates to a
++ * single step (alpha ~ 1), so auto-brightness jumps instead of fading and only
++ * reacts when the light changes.  Re-broadcast the last reading a few times a
++ * second while a client has claimed the light sensor so the filter keeps
++ * running smoothly (no extra DSP/QMI traffic). */
++#define LIGHT_HEARTBEAT_MS 250
++
++static gboolean
++light_heartbeat_cb (gpointer user_data)
++{
++	SensorData *data = user_data;
++
++	if (g_hash_table_size (data->clients[DRIVER_TYPE_LIGHT]) == 0) {
++		data->light_heartbeat_id = 0;
++		return G_SOURCE_REMOVE;
++	}
++
++	if (data->previous_level > 0)
++		send_dbus_event (data, PROP_LIGHT_LEVEL);
++
++	return G_SOURCE_CONTINUE;
++}
++
+ static void
+ light_changed_func (SensorDevice *sensor_device,
+ 		    gpointer      readings_data,
+@@ -937,6 +985,9 @@
+ 			 tmp, data->previous_level);
+ 	}
+ 
++	if (data->light_heartbeat_id == 0)
++		data->light_heartbeat_id = g_timeout_add (LIGHT_HEARTBEAT_MS, light_heartbeat_cb, data);
++
+ 	maybe_notify_sensor_startup_finished (data, DRIVER_TYPE_LIGHT);
+ }
+ 
+@@ -1186,6 +1237,7 @@
+ 
+ 	data = g_new0 (SensorData, 1);
+ 	data->previous_orientation = ORIENTATION_UNDEFINED;
++	data->pending_orientation = ORIENTATION_UNDEFINED;
+ 	data->previous_tilt = TILT_UNDEFINED;
+ 	data->uses_lux = TRUE;
+ 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Bring up Venus CS35L41 TDM sound card (modules + conservative mixer baseline)
+After=venus-hardware.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/venus-audio-manual
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Re-arm CS35L41 DSP1 protection after WirePlumber starts
+After=wireplumber.service
+PartOf=wireplumber.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'sleep 2; exec sudo -n /usr/local/sbin/venus-cspl-prot --dsp'
+
+[Install]
+WantedBy=wireplumber.service

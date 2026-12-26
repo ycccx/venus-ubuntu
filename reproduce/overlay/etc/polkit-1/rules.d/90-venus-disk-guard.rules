@@ -1,0 +1,21 @@
+// venus: the desktop user must not format, erase or otherwise modify the phone's disks or Android's
+// partitions (handoff §7).  Reading and mounting are left to udisks2's own defaults; every other
+// org.freedesktop.udisks2 action is refused for the desktop user.  root is not affected: this is a
+// guard against accidents in the desktop, not a security boundary.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "venus")
+        return undefined;
+    if (action.id.indexOf("org.freedesktop.udisks2.") !== 0)
+        return undefined;
+    var allowed = [
+        "org.freedesktop.udisks2.open-device",
+        "org.freedesktop.udisks2.filesystem-mount",
+        "org.freedesktop.udisks2.filesystem-mount-system",
+        "org.freedesktop.udisks2.filesystem-unmount-others",
+        "org.freedesktop.udisks2.eject-media",
+        "org.freedesktop.udisks2.power-off-drive"
+    ];
+    if (allowed.indexOf(action.id) >= 0)
+        return undefined;
+    return polkit.Result.NO;
+});

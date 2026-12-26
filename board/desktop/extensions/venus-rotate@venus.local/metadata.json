@@ -1,0 +1,8 @@
+{
+  "uuid": "venus-rotate@venus.local",
+  "name": "Venus Rotate",
+  "description": "Quick Settings rotation control for the Venus phone: toggle portrait/landscape, pick 0/90/270 degrees, or switch back to automatic (sensor) rotation.",
+  "shell-version": ["50", "50.1"],
+  "session-modes": ["user"],
+  "version": 3
+}

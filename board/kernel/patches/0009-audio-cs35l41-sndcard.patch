@@ -1,0 +1,828 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] audio-cs35l41-sndcard
+
+ASoC: cs35l41 and SM8350 sound card for venus
+---
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -22,9 +22,24 @@
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/tlv.h>
++#include <linux/debugfs.h>
+ 
+ #include "cs35l41.h"
+ 
++MODULE_IMPORT_NS("FW_CS_DSP");
++
++/*
++ * v78: when DSP1 Protection is armed and userspace selected PCM Source=DSP,
++ * GLOBAL_EN power-up resets DAC_PCM1_SRC to its OTP default (ASP 0x08).
++ * Re-apply DSP (0x32) after GLOBAL_EN when this parameter is 1.
++ */
++static int pcm_source_dsp;
++module_param(pcm_source_dsp, int, 0644);
++MODULE_PARM_DESC(pcm_source_dsp, "Restore DAC_PCM1_SRC=DSP after GLOBAL_EN");
++static unsigned int pcm_restore_delay_ms = 600;
++module_param(pcm_restore_delay_ms, uint, 0644);
++MODULE_PARM_DESC(pcm_restore_delay_ms, "Delay before deferred DAC_PCM1_SRC restore (ms, >=500; default 600)");
++
+ static const char * const cs35l41_supplies[CS35L41_NUM_SUPPLIES] = {
+ 	"VA",
+ 	"VP",
+@@ -210,6 +225,34 @@
+ 	}
+ }
+ 
++/*
++ * v85: restore DAC_PCM1_SRC=DSP (0x32) when DSP1 Protection is armed.
++ * GLOBAL_EN power-up and the DSP1 POST_PMU boot path can both leave the
++ * hardware mux at ASP (0x08), so call this after each of them.
++ */
++static int cs35l41_restore_pcm_source(struct cs35l41_private *cs35l41)
++{
++	unsigned int v = 0;
++	int ret;
++
++	if (!pcm_source_dsp || !cs35l41->dsp.preloaded)
++		return 0;
++	ret = regmap_update_bits(cs35l41->regmap, CS35L41_DAC_PCM1_SRC,
++				 CS35L41_ASP_SOURCE_MASK, 0x32);
++	regmap_read(cs35l41->regmap, CS35L41_DAC_PCM1_SRC, &v);
++	dev_info(cs35l41->dev, "v85 restore PCM Source ret=%d mux=%#x\n", ret, v);
++	return ret;
++}
++
++static void cs35l41_pcm_src_work_fn(struct work_struct *work)
++{
++	struct cs35l41_private *cs35l41 =
++		container_of(work, struct cs35l41_private, pcm_src_work.work);
++
++	/* v85: chip boot/OTP sequence finishes ~0.5 s after GLOBAL_EN. */
++	cs35l41_restore_pcm_source(cs35l41);
++}
++
+ static int cs35l41_dsp_audio_ev(struct snd_soc_dapm_widget *w,
+ 				struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -220,8 +263,35 @@
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		if (!cs35l41->dsp.cs_dsp.running)
+-			return wm_adsp_event(w, kcontrol, event);
++		if (!cs35l41->dsp.cs_dsp.running) {
++			ret = wm_adsp_event(w, kcontrol, event);
++			if (ret)
++				return ret;
++			/*
++			 * v68: the firmware boots here, in the middle of the first
++			 * stream.  cs35l41_main_amp_event() already ran (it saw
++			 * cs_dsp.running == false), so nobody sent RESUME and the
++			 * DSP stays paused, muting the amp.  Wake it up now and
++			 * program the Android boost value while we are here.
++			 */
++			ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2,
++					  &fw_status);
++			if (ret < 0)
++				return ret;
++			if (fw_status == CSPL_MBOX_STS_RUNNING ||
++			    fw_status == CSPL_MBOX_STS_PAUSED) {
++				ret = cs35l41_set_cspl_mbox_cmd(cs35l41->dev,
++								cs35l41->regmap,
++								CSPL_MBOX_CMD_RESUME);
++				if (ret)
++					return ret;
++			}
++			ret = regmap_write(cs35l41->regmap, CS35L41_VPBR_CFG,
++					   0x0200530e);
++			if (ret)
++				return ret;
++			return 0;
++		}
+ 
+ 		ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2, &fw_status);
+ 		if (ret < 0) {
+@@ -240,8 +310,11 @@
+ 			return -EINVAL;
+ 		}
+ 
+-		return cs35l41_set_cspl_mbox_cmd(cs35l41->dev, cs35l41->regmap,
++		ret = cs35l41_set_cspl_mbox_cmd(cs35l41->dev, cs35l41->regmap,
+ 						 CSPL_MBOX_CMD_RESUME);
++		if (ret)
++			return ret;
++		return 0;
+ 	case SND_SOC_DAPM_PRE_PMD:
+ 		return cs35l41_set_cspl_mbox_cmd(cs35l41->dev, cs35l41->regmap,
+ 						 CSPL_MBOX_CMD_PAUSE);
+@@ -514,14 +587,116 @@
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
++		/* v74: keep PA muted until GLOBAL_EN, DSP and clock are settled. */
++		regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
++				   0x00000010, 0x00000010);
++		/*
++		 * v85: keep the hardware mux on ASP while muted.  GLOBAL_EN boot
++		 * resets it to ASP repeatedly (~0.45 s) anyway, so starting on DSP
++		 * would cause an extra DSP->ASP glitch right after unmute.  The
++		 * deferred work switches to DSP once the chip is settled.
++		 */
++		if (pcm_source_dsp && cs35l41->dsp.preloaded)
++			regmap_update_bits(cs35l41->regmap, CS35L41_DAC_PCM1_SRC,
++					   CS35L41_ASP_SOURCE_MASK, 0x08);
++		{
++			unsigned int v = 0;
++
++			regmap_read(cs35l41->regmap, CS35L41_AMP_OUT_MUTE, &v);
++			dev_info(cs35l41->dev, "v75 PRE_PMU mute=%#x\n", v);
++		}
++		break;
++	case SND_SOC_DAPM_POST_PMU:
+ 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
+ 						cs35l41_pup_patch,
+ 						ARRAY_SIZE(cs35l41_pup_patch));
+ 
+ 		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
+ 					    1, &cs35l41->dsp.cs_dsp);
++		if (ret)
++			break;
++
++		/*
++		 * v70: on the ASP-direct path the protection firmware never
++		 * boots, so nothing overwrites the boost target after
++		 * power-up.  Program the Android value (0x0200530e) once,
++		 * right after GLOBAL_EN, and keep it.
++		 */
++		regmap_write(cs35l41->regmap, CS35L41_VPBR_CFG, 0x0200530e);
++
++		/*
++		 * v27: 厂商 cs35l41_main_amp_event() 在 GLOBAL_EN 之后必定下发
++		 * 邮箱命令（RESUME/REINIT）。主线只在 cs35l41_dsp_audio_ev() 里发，
++		 * 而首次播放时该处因固件尚未 running 直接 return，命令永远发不出去，
++		 * 固件停在暂停态、不消费数据、功放被按住。这里按厂商时序补齐。
++		 */
++		if (cs35l41->dsp.cs_dsp.running) {
++			unsigned int fw_status;
++
++			ret = regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2,
++					  &fw_status);
++			if (ret)
++				break;
++
++			switch (fw_status) {
++			case CSPL_MBOX_STS_RUNNING:
++			case CSPL_MBOX_STS_PAUSED:
++				ret = cs35l41_set_cspl_mbox_cmd(cs35l41->dev,
++								cs35l41->regmap,
++								CSPL_MBOX_CMD_RESUME);
++				break;
++			case CSPL_MBOX_STS_RDY_FOR_REINIT:
++				ret = cs35l41_set_cspl_mbox_cmd(cs35l41->dev,
++								cs35l41->regmap,
++								CSPL_MBOX_CMD_REINIT);
++				break;
++			default:
++				dev_warn(cs35l41->dev,
++					 "unexpected DSP fw status %u\n", fw_status);
++				break;
++			}
++		}
++		/*
++		 * v77/v78: GLOBAL_EN power-up resets DAC_PCM1_SRC to its OTP
++		 * default (ASP 0x08).  When DSP1 Protection is armed (userspace
++		 * sets pcm_source_dsp=1 together with PCM Source=DSP), put the
++		 * mux back to DSP (0x32) after GLOBAL_EN and before the PA is
++		 * unmuted, so playback does not silently bypass DSP1 protection
++		 * and the PCM Source control agrees with the hardware register.
++		 */
++		if (pcm_source_dsp && cs35l41->dsp.preloaded) {
++			/* v85: only the deferred work restores DSP (no early overwritten write). */
++			schedule_delayed_work(&cs35l41->pcm_src_work,
++					      msecs_to_jiffies(pcm_restore_delay_ms));
++		}
++		if (ret) {
++			dev_warn(cs35l41->dev, "v75 POST_PMU failed ret=%d, mute kept\n", ret);
++			break;
++		}
++		/* Let the PA/DSP settle muted before releasing the output. */
++		usleep_range(10000, 12000);
++		{
++			unsigned int v = 0;
++			int rc2;
++
++			rc2 = regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
++						 0x00000010, 0);
++			regmap_read(cs35l41->regmap, CS35L41_AMP_OUT_MUTE, &v);
++			dev_info(cs35l41->dev, "v75 POST_PMU clear ret=%d mute=%#x\n",
++				 rc2, v);
++		}
+ 		break;
+-	case SND_SOC_DAPM_POST_PMD:
++	case SND_SOC_DAPM_PRE_PMD:
++		cancel_delayed_work_sync(&cs35l41->pcm_src_work);
++		regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
++				   0x00000010, 0x00000010);
++		{
++			unsigned int v = 0;
++
++			regmap_read(cs35l41->regmap, CS35L41_AMP_OUT_MUTE, &v);
++			dev_info(cs35l41->dev, "v75 PRE_PMD mute=%#x\n", v);
++		}
++		usleep_range(2000, 3000);
+ 		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
+ 					    0, &cs35l41->dsp.cs_dsp);
+ 
+@@ -577,7 +752,7 @@
+ 
+ 	SND_SOC_DAPM_OUT_DRV_E("Main AMP", CS35L41_PWR_CTRL2, 0, 0, NULL, 0,
+ 			       cs35l41_main_amp_event,
+-			       SND_SOC_DAPM_POST_PMD |	SND_SOC_DAPM_PRE_PMU),
++			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+ 
+ 	SND_SOC_DAPM_MUX("ASP TX1 Source", SND_SOC_NOPM, 0, 0, &asp_tx1_mux),
+ 	SND_SOC_DAPM_MUX("ASP TX2 Source", SND_SOC_NOPM, 0, 0, &asp_tx2_mux),
+@@ -669,6 +844,13 @@
+ 
+ 	{"PCM Source", "ASP", "ASPRX1"},
+ 	{"PCM Source", "DSP", "DSP1"},
++
++	/*
++	 * v73: restore the upstream CLASS H <- PCM Source route so the mux
++	 * controls the DAC path.  With "PCM Source" = DSP (0x32), DAPM powers
++	 * DSP1 and the protection firmware runs in the playback path; with
++	 * "PCM Source" = ASP (0x08), CLASS H stays on the direct ASPRX1 path.
++	 */
+ 	{"CLASS H", NULL, "PCM Source"},
+ };
+ 
+@@ -925,6 +1107,174 @@
+ 	SND_SOC_DAPM_SUPPLY("VSPK", CS35L41_GPIO1_CTRL1, CS35L41_GPIO_LVL_SHIFT, 0, NULL, 0),
+ };
+ 
++
++/*
++ * v71/v72: userspace access to the speaker-protection algorithm's coefficients.
++ * v72 enlarges the write buffer so 400-byte CSPL_UPDATE_PARAMS_CONFIG
++ * (and the 108/216-byte vendor delta payloads) can be written in one go.
++ *
++ * The CSPL firmware exposes CSPL_CAL_R / CSPL_CAL_AMBIENT /
++ * CSPL_UPDATE_PARAMS_CONFIG ... as cs_dsp coefficients, but the ASoC side of
++ * this driver (unlike the HDA one) never turns them into ALSA controls, and
++ * cs_dsp's debugfs only prints a read-only list.  This adds one debugfs file per
++ * codec, "cspl", with a tiny ASCII command interface:
++ *
++ *   echo "R NAME"       > cspl     # read a control  -> cat cspl  (hex)
++ *   echo "W NAME 010203" > cspl    # write raw bytes
++ *   echo "L"            > cspl     # list control names -> cat cspl
++ *
++ * Nothing in the audio path is touched: it only reads/writes DSP coefficient
++ * memory through cs_dsp, so it is safe while the DAC stays on ASPRX1.
++ */
++struct cs35l41_cspl_dbg {
++	struct cs35l41_private *cs35l41;
++	char out[2600];
++	unsigned int out_len;
++};
++
++static struct cs_dsp_coeff_ctl *cs35l41_cspl_find(struct cs_dsp *dsp, const char *name)
++{
++	struct cs_dsp_coeff_ctl *ctl;
++
++	list_for_each_entry(ctl, &dsp->ctl_list, list) {
++		if (ctl->fw_name && !strcmp(ctl->fw_name, name))
++			return ctl;
++		if (ctl->subname && ctl->subname_len &&
++		    !strncmp(ctl->subname, name, ctl->subname_len))
++			return ctl;
++	}
++	return NULL;
++}
++
++static ssize_t cs35l41_cspl_read(struct file *f, char __user *ubuf,
++				 size_t count, loff_t *ppos)
++{
++	struct cs35l41_cspl_dbg *d = f->private_data;
++
++	return simple_read_from_buffer(ubuf, count, ppos, d->out, d->out_len);
++}
++
++static ssize_t cs35l41_cspl_write(struct file *f, const char __user *ubuf,
++				  size_t count, loff_t *ppos)
++{
++	struct cs35l41_cspl_dbg *d = f->private_data;
++	struct cs_dsp *dsp = &d->cs35l41->dsp.cs_dsp;
++	char buf[1024], op[4] = "", name[64] = "";
++	char *hex = NULL, *p, *end;
++	struct cs_dsp_coeff_ctl *ctl;
++	unsigned char raw[512];
++	int i, n, ret = 0, hl;
++
++	if (count == 0 || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	n = sscanf(buf, "%3s %63s", op, name);
++	if (n < 1)
++		return -EINVAL;
++
++	/* v72: keep the rest of the line as hex payload (up to 400-byte coeffs). */
++	p = buf;
++	while (*p && *p != ' ' && *p != '\t' && *p != '\n')
++		p++;
++	while (*p == ' ' || *p == '\t')
++		p++;
++	while (*p && *p != ' ' && *p != '\t' && *p != '\n')
++		p++;
++	while (*p == ' ' || *p == '\t')
++		p++;
++	hex = p;
++	end = hex + strlen(hex);
++	while (end > hex && (end[-1] == '\n' || end[-1] == '\r' ||
++			     end[-1] == ' ' || end[-1] == '\t'))
++		*--end = '\0';
++
++	d->out_len = 0;
++	d->out[0] = '\0';
++
++	if (!strcmp(op, "L")) {
++		list_for_each_entry(ctl, &dsp->ctl_list, list) {
++			ret = scnprintf(d->out + d->out_len, sizeof(d->out) - d->out_len,
++					"%s len=%u\n",
++					ctl->fw_name ? ctl->fw_name : "?", ctl->len);
++			if (ret <= 0)
++				break;
++			d->out_len += ret;
++		}
++		return count;
++	}
++
++	if (n < 2)
++		return -EINVAL;
++
++	ctl = cs35l41_cspl_find(dsp, name);
++	if (!ctl) {
++		d->out_len = scnprintf(d->out, sizeof(d->out), "no such control\n");
++		return count;
++	}
++
++	if (!strcmp(op, "R")) {
++		if (ctl->len > sizeof(raw))
++			return -EINVAL;
++		ret = cs_dsp_coeff_read_ctrl(ctl, 0, raw, ctl->len);
++		if (ret) {
++			d->out_len = scnprintf(d->out, sizeof(d->out), "read error %d\n", ret);
++			return count;
++		}
++		for (i = 0; i < ctl->len && d->out_len + 3 < sizeof(d->out); i++)
++			d->out_len += scnprintf(d->out + d->out_len, sizeof(d->out) - d->out_len,
++						"%02x", raw[i]);
++		d->out_len += scnprintf(d->out + d->out_len, sizeof(d->out) - d->out_len, "\n");
++		return count;
++	}
++
++	if (!strcmp(op, "W")) {
++		memset(raw, 0, sizeof(raw));
++		hl = strlen(hex);
++		if (hl % 2 || hl / 2 > ctl->len)
++			return -EINVAL;
++		for (i = 0; i < hl / 2; i++) {
++			unsigned int v;
++
++			if (sscanf(hex + 2 * i, "%2x", &v) != 1)
++				return -EINVAL;
++			raw[i] = v;
++		}
++		ret = cs_dsp_coeff_write_ctrl(ctl, 0, raw, ctl->len);
++		d->out_len = scnprintf(d->out, sizeof(d->out), ret < 0 ? "write error %d" : "ok", ret);
++		return count;
++	}
++
++	return -EINVAL;
++}
++
++static const struct file_operations cs35l41_cspl_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = cs35l41_cspl_read,
++	.write = cs35l41_cspl_write,
++	.llseek = default_llseek,
++};
++
++static void cs35l41_cspl_debugfs(struct snd_soc_component *component,
++				 struct cs35l41_private *cs35l41)
++{
++	struct cs35l41_cspl_dbg *d;
++
++	if (!component->debugfs_root)
++		return;
++
++	d = devm_kzalloc(component->dev, sizeof(*d), GFP_KERNEL);
++	if (!d)
++		return;
++
++	d->cs35l41 = cs35l41;
++	debugfs_create_file("cspl", 0600, component->debugfs_root, d,
++			    &cs35l41_cspl_fops);
++}
++
+ static int cs35l41_component_probe(struct snd_soc_component *component)
+ {
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
+@@ -943,7 +1293,21 @@
+ 			return ret;
+ 	}
+ 
+-	return wm_adsp2_component_probe(&cs35l41->dsp, component);
++	/*
++	 * Keep the power-on default on the direct ASP path for safe fallback;
++	 * userspace switches "PCM Source" to DSP (0x32) when protection is
++	 * wanted, and the DAPM mux then powers DSP1.
++	 */
++	regmap_update_bits(cs35l41->regmap, CS35L41_DAC_PCM1_SRC,
++			   CS35L41_ASP_SOURCE_MASK, 0x08);
++
++	ret = wm_adsp2_component_probe(&cs35l41->dsp, component);
++	if (ret)
++		return ret;
++
++	cs35l41_cspl_debugfs(component, cs35l41);
++
++	return 0;
+ }
+ 
+ static void cs35l41_component_remove(struct snd_soc_component *component)
+@@ -1185,6 +1549,16 @@
+ 				ret = -ENOMEM;
+ 				goto err;
+ 			}
++		} else if (!device_property_read_string(cs35l41->dev, "sound-name-prefix", &tmp) &&
++			   strstr(tmp, "RCV")) {
++			/* Venus top speaker (RCV) uses the vendor RCV-revb2 DSP firmware;
++			 * select it via the per-component firmware suffix without changing DT.
++			 */
++			sub = kstrdup("venus", GFP_KERNEL);
++			if (!sub) {
++				ret = -ENOMEM;
++				goto err;
++			}
+ 		}
+ 	}
+ 
+@@ -1205,6 +1579,8 @@
+ 	int irq_pol = 0;
+ 	int ret;
+ 
++	INIT_DELAYED_WORK(&cs35l41->pcm_src_work, cs35l41_pcm_src_work_fn);
++
+ 	if (hw_cfg) {
+ 		cs35l41->hw_cfg = *hw_cfg;
+ 	} else {
+@@ -1375,6 +1751,7 @@
+ 
+ void cs35l41_remove(struct cs35l41_private *cs35l41)
+ {
++	cancel_delayed_work_sync(&cs35l41->pcm_src_work);
+ 	pm_runtime_get_sync(cs35l41->dev);
+ 	pm_runtime_dont_use_autosuspend(cs35l41->dev);
+ 	pm_runtime_disable(cs35l41->dev);
+@@ -1400,6 +1777,8 @@
+ 	struct cs35l41_private *cs35l41 = dev_get_drvdata(dev);
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime suspend\n");
++	dev_info(cs35l41->dev, "v80 runtime_suspend pre=%d run=%d\n",
++		 cs35l41->dsp.preloaded, cs35l41->dsp.cs_dsp.running);
+ 
+ 	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
+ 		return 0;
+@@ -1443,6 +1822,7 @@
+ 
+ 	cs35l41_init_boost(cs35l41->dev, cs35l41->regmap, &cs35l41->hw_cfg);
+ 
++
+ 	return 0;
+ }
+ 
+@@ -1496,3 +1876,5 @@
+ MODULE_DESCRIPTION("ASoC CS35L41 driver");
+ MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
+ MODULE_LICENSE("GPL");
++
++
+--- a/sound/soc/codecs/cs35l41-lib.c
++++ b/sound/soc/codecs/cs35l41-lib.c
+@@ -1590,3 +1590,4 @@
+ MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
+ MODULE_AUTHOR("Lucas Tanure, Cirrus Logic Inc, <tanureal@opensource.cirrus.com>");
+ MODULE_LICENSE("GPL");
++
+--- a/sound/soc/codecs/cs35l41.h
++++ b/sound/soc/codecs/cs35l41.h
+@@ -13,12 +13,13 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/firmware.h>
++#include <linux/workqueue.h>
+ #include <sound/core.h>
+ #include <sound/cs35l41.h>
+ 
+ #include "wm_adsp.h"
+ 
+-#define CS35L41_RX_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE)
++#define CS35L41_RX_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | SNDRV_PCM_FMTBIT_S32_LE)
+ #define CS35L41_TX_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE)
+ 
+ extern const struct dev_pm_ops cs35l41_pm_ops;
+@@ -33,6 +34,8 @@
+ 	int irq;
+ 	/* GPIO for /RST */
+ 	struct gpio_desc *reset_gpio;
++	/* v81: deferred restore of DAC_PCM1_SRC after power-up settles */
++	struct delayed_work pcm_src_work;
+ };
+ 
+ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg);
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -195,6 +195,14 @@
+ 	  SM8250 SoC-based systems.
+ 	  Say Y if you want to use audio device on this SoCs.
+ 
++config SND_SOC_SM8350
++	tristate "SoC machine driver for SM8350 TDM boards"
++	depends on QCOM_APR
++	select SND_SOC_QDSP6
++	select SND_SOC_QCOM_COMMON
++	help
++	  Say Y if you want to use TDM audio on Qualcomm SM8350 boards.
++
+ config SND_SOC_SC8280XP
+ 	tristate "SoC Machine driver for SC8280XP boards"
+ 	depends on QCOM_APR && SOUNDWIRE
+--- a/sound/soc/qcom/Makefile
++++ b/sound/soc/qcom/Makefile
+@@ -26,6 +26,7 @@
+ snd-soc-sc7280-y := sc7280.o
+ snd-soc-sdm845-y := sdm845.o
+ snd-soc-sm8250-y := sm8250.o
++snd-soc-sm8350-y := sm8350-sndcard.o
+ snd-soc-sc8280xp-y := sc8280xp.o
+ snd-soc-qcom-common-y := common.o
+ snd-soc-qcom-sdw-y := sdw.o
+@@ -40,6 +41,7 @@
+ obj-$(CONFIG_SND_SOC_SC8280XP) += snd-soc-sc8280xp.o
+ obj-$(CONFIG_SND_SOC_SDM845) += snd-soc-sdm845.o
+ obj-$(CONFIG_SND_SOC_SM8250) += snd-soc-sm8250.o
++obj-$(CONFIG_SND_SOC_SM8350) += snd-soc-sm8350.o
+ obj-$(CONFIG_SND_SOC_QCOM_COMMON) += snd-soc-qcom-common.o
+ obj-$(CONFIG_SND_SOC_QCOM_SDW) += snd-soc-qcom-sdw.o
+ obj-$(CONFIG_SND_SOC_X1E80100) += snd-soc-x1e80100.o
+--- /dev/null
++++ b/sound/soc/qcom/sm8350-sndcard.c
+@@ -0,0 +1,243 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/cs35l41.h>
++#include "common.h"
++#include "qdsp6/q6afe.h"
++
++#define SM8350_TDM_MAP_MAX	8
++
++struct sm8350_tdm_config {
++	u32 slots;
++	u32 slot_width;
++	u32 slot_mask;
++	u32 channels;
++	u32 channel_map[SM8350_TDM_MAP_MAX];
++};
++
++struct sm8350_snd_data {
++	struct snd_soc_card *card;
++	struct sm8350_tdm_config rx0;
++	struct sm8350_tdm_config rx1;
++};
++
++static int sm8350_read_tdm_config(struct device *dev, const char *prefix,
++				  struct sm8350_tdm_config *config)
++{
++	char property[40];
++	int ret;
++
++	snprintf(property, sizeof(property), "%s-slots", prefix);
++	ret = of_property_read_u32(dev->of_node, property, &config->slots);
++	if (ret)
++		return ret;
++
++	snprintf(property, sizeof(property), "%s-slot-width", prefix);
++	ret = of_property_read_u32(dev->of_node, property, &config->slot_width);
++	if (ret)
++		return ret;
++
++	snprintf(property, sizeof(property), "%s-slot-mask", prefix);
++	ret = of_property_read_u32(dev->of_node, property, &config->slot_mask);
++	if (ret)
++		return ret;
++
++	snprintf(property, sizeof(property), "%s-channels", prefix);
++	ret = of_property_read_u32(dev->of_node, property, &config->channels);
++	if (ret)
++		return ret;
++	if (!config->channels || config->channels > SM8350_TDM_MAP_MAX)
++		return -EINVAL;
++
++	snprintf(property, sizeof(property), "%s-channel-map", prefix);
++	return of_property_read_u32_array(dev->of_node, property,
++					  config->channel_map,
++					  config->channels);
++}
++
++static int sm8350_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
++				     struct snd_pcm_hw_params *params)
++{
++	struct snd_interval *rate = hw_param_interval(params,
++					SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *channels = hw_param_interval(params,
++					SNDRV_PCM_HW_PARAM_CHANNELS);
++	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++
++	rate->min = rate->max = 48000;
++	channels->min = channels->max = 1;
++	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
++
++	return 0;
++}
++
++static int sm8350_tdm_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct sm8350_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct sm8350_tdm_config *config = NULL;
++	int ret;
++
++	switch (dai->id) {
++	case TERTIARY_TDM_RX_0:
++		config = &data->rx0;
++		break;
++	case TERTIARY_TDM_RX_1:
++		config = &data->rx1;
++		break;
++	default:
++		return 0;
++	}
++
++	ret = snd_soc_dai_set_sysclk(dai, Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
++				     params_rate(params) * config->slot_width * config->slots,
++				     SND_SOC_CLOCK_OUT);
++	if (ret)
++		return ret;
++
++	/*
++	 * v28: configure the CS35L41 PLL from the ASP bit clock.
++	 * snd_soc_dai_set_sysclk() on the codec only reaches the DAI op
++	 * (FS_MON), so call the component op to program REFCLK_FREQ and
++	 * PLL_CLK_EN. Without this the codec's RAW IRQ3 bit4 (PLL_UNLOCK)
++	 * stays set and the ASP/DSP have no internal clock.
++	 */
++	{
++		struct snd_soc_dai *codec_dai;
++		int i;
++
++		for_each_rtd_codec_dais(rtd, i, codec_dai) {
++			ret = snd_soc_component_set_sysclk(codec_dai->component,
++							   CS35L41_CLKID_SCLK, 0,
++							   params_rate(params) *
++							   config->slot_width * config->slots,
++							   SND_SOC_CLOCK_IN);
++			if (ret)
++				return ret;
++		}
++	}
++
++	ret = snd_soc_dai_set_tdm_slot(dai, 0, config->slot_mask,
++				       config->slots, config->slot_width);
++	if (ret)
++		return ret;
++
++	return snd_soc_dai_set_channel_map(dai, 0, NULL,
++					   config->channels,
++					   config->channel_map);
++}
++
++	/*
++	 * v63: match Android exactly — 32-bit TDM slot, 24-bit ASP word,
++	 * S24_LE samples from the ASM front-end (which caps at 24 bit).
++	 */
++static int sm8350_tdm_prepare(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *codec_dai;
++	int i, ret;
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		ret = snd_soc_component_update_bits(codec_dai->component,
++						    CS35L41_SP_FORMAT,
++						    CS35L41_ASP_WIDTH_RX_MASK,
++						    32 << CS35L41_ASP_WIDTH_RX_SHIFT);
++		if (ret < 0)
++			return ret;
++		ret = snd_soc_component_update_bits(codec_dai->component,
++						    CS35L41_SP_RX_WL,
++						    CS35L41_ASP_RX_WL_MASK,
++						    24 << CS35L41_ASP_RX_WL_SHIFT);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
++static const struct snd_soc_ops sm8350_be_ops = {
++	.hw_params = sm8350_tdm_hw_params,
++	.prepare = sm8350_tdm_prepare,
++};
++
++static void sm8350_add_be_ops(struct snd_soc_card *card)
++{
++	struct snd_soc_dai_link *link;
++	int i;
++
++	for_each_card_prelinks(card, i, link) {
++		if (link->no_pcm) {
++			/*
++			 * v64: the AFE emits a DSP_A/TDM frame (sync pulse then
++			 * data with no 1-bit delay), while qcom_snd_parse_of()
++			 * leaves dai_fmt at I2S.  Android programs ASP_FMT=0
++			 * (DSP_A); with I2S the codec shifts every slot by one
++			 * bit and the received audio is garbage.
++			 */
++			link->dai_fmt = SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_DSP_A;
++			link->be_hw_params_fixup = sm8350_be_hw_params_fixup;
++			link->ops = &sm8350_be_ops;
++		}
++	}
++}
++
++static int sm8350_platform_probe(struct platform_device *pdev)
++{
++	struct sm8350_snd_data *data;
++	struct snd_soc_card *card;
++	int ret;
++
++	data = devm_kzalloc(&pdev->dev, sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	ret = sm8350_read_tdm_config(&pdev->dev, "qcom,tdm-rx0", &data->rx0);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret, "missing TDM RX0 config\n");
++
++	ret = sm8350_read_tdm_config(&pdev->dev, "qcom,tdm-rx1", &data->rx1);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret, "missing TDM RX1 config\n");
++
++	card = devm_kzalloc(&pdev->dev, sizeof(*card), GFP_KERNEL);
++	if (!card)
++		return -ENOMEM;
++
++	data->card = card;
++	card->dev = &pdev->dev;
++	card->owner = THIS_MODULE;
++	card->driver_name = "sm8350";
++	snd_soc_card_set_drvdata(card, data);
++	dev_set_drvdata(&pdev->dev, card);
++
++	ret = qcom_snd_parse_of(card);
++	if (ret)
++		return ret;
++
++	sm8350_add_be_ops(card);
++	return devm_snd_soc_register_card(&pdev->dev, card);
++}
++
++static const struct of_device_id sm8350_sndcard_match[] = {
++	{ .compatible = "qcom,sm8350-sndcard" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, sm8350_sndcard_match);
++
++static struct platform_driver sm8350_sndcard_driver = {
++	.driver = {
++		.name = "snd-sm8350",
++		.of_match_table = sm8350_sndcard_match,
++	},
++	.probe = sm8350_platform_probe,
++};
++module_platform_driver(sm8350_sndcard_driver);
++
++MODULE_DESCRIPTION("ASoC machine driver for Qualcomm SM8350 TDM speakers");
++MODULE_LICENSE("GPL");

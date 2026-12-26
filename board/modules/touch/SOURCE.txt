@@ -1,0 +1,55 @@
+Touch driver — Xiaomi Mi 11 (venus), STM FTS controller on SPI11
+===============================================================
+
+Source
+  https://github.com/zhyiheihei/venus-mainline  kernel/venus/fts-spi-venus.c
+  branch main, commit 2a8b8c72ff (2026-12-01), GPL-2.0 (SPDX-License-Identifier in the file).
+  Upstream file SHA256 6e45a15a675c14c6b1496174b673d3d3b8998352a2f2ac0ab1d41d6027c42d80.
+
+This file is NOT that unmodified copy.  It is the version that ended up running on
+the phone (dt2w-pm2, 2026-12-23), built on the reference driver with the changes
+below; every change is commented in place.
+
+What we changed, and why
+  1. read_all() reads ONE event (8 bytes, 9-byte transfer) per transaction instead of
+     FTS_EVENT_SIZE * FTS_MAX_EVENTS = 256 bytes (+1 dummy).  geni_can_dma() pushes
+     anything longer than tx_fifo_depth * fifo_width / bits_per_word (= 256 here) down
+     the DMA path, which fails on this controller: every read returned -22.
+  2. probe() enables IRQ 177 after "ready" and power_cycle() tracks ts->powered, so the
+     first probe no longer emits "unbalanced disables for pm8350c_l2 / ts_avdd" WARNs.
+  3. Safety fallback: after 64 consecutive empty/error IRQs (level-low INT not cleared)
+     the threaded handler disables the IRQ and switches to a 20 ms poll_work; normal
+     operation runs entirely on interrupts.
+  4. Double-tap-to-wake: while the panel is off the driver polls the controller every
+     160 ms (dt2w-pm2 tuning; earlier 20/50 ms variants drained more battery), and
+     reports a wake key on a double tap.  This is what the last verified boot image
+     (v43) ran.
+  5. Suspend/resume hooks so the polling stops while the system is suspended.
+
+This file's SHA256 (LF line endings): 3fb87976d70ed706dd53186f63c75b48fcd50c51e5def262a8e23f8813c87695
+The module built from it on the phone: fts-spi-venus.ko 20,096 B,
+sha256 9643c9eb… (dt2w-pm2, the one shipped in the rootfs of boot v43).
+
+Hardware / device tree (for anyone re-creating the nodes)
+  SPI11 = spi@a8c000, pin function qup11 = gpio48-51; TP_RESET_N = gpio22,
+  TP_INT_N = gpio23, TP_3P3_EN = gpio132; vdd = pm8350c L2 (1.8 V), avdd = ts_avdd
+  (regulator-fixed 3.3 V from pm8350c L3, gpio132 active high, 4 ms).
+  The base tree also carries a stale I2C description of the same chip
+  (geniqup@8c0000/i2c@894000/touchscreen@49, "st,stmfts"): it references the same
+  reset line, and with the shared-GPIO framework every consumer request then returns
+  -EPROBE_DEFER until gpio-shared-proxy.ko is loaded.  Our device tree switches that
+  node off; see board/kernel/patches/0013 and reproduce/docs/05.
+  Note: spi@a94000 is SE13 (qup13 = gpio0/1), not this controller — an early version
+  had that wrong and the SPI driver answered "Invalid proto 3" (I2C firmware).
+
+Build
+  ./build.sh /path/to/linux-7.2.6      (external module of the same tree the kernel
+  comes from; release string must match, CONFIG_MODVERSIONS is off).  The module needs
+  spi-geni-qcom.ko, which is =m in venus_defconfig.  Drivers live in the rootfs, never
+  in the boot image.
+
+Limits
+  - dt2w polling at 160 ms costs battery while the screen is off; it was the user's
+    accepted trade-off, not a tuned optimum.
+  - The 64-IRQ fallback path is a safety net; on the phone it never triggered.
+  - Tap thresholds were tuned by feel on one unit; no characterization data.

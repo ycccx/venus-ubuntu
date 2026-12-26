@@ -1,0 +1,8 @@
+{
+  "uuid": "venus-flashlight@venus.local",
+  "name": "Venus Flashlight",
+  "description": "Wi-Fi style Flashlight QuickMenuToggle for the GNOME Quick Settings menu: tap to toggle the venus PM8350C flash LED controller (leds-qcom-flash, torch mode), use the arrow submenu for four brightness levels (25/50/75/100%, default 100%). Writes /sys/class/leds red:flash brightness attributes.",
+  "shell-version": ["50", "50.1"],
+  "url": "https://localhost/",
+  "version": 3
+}

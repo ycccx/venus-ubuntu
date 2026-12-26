@@ -1,0 +1,10 @@
+[Unit]
+Description=Venus: make WCN6855 Bluetooth adapter connectable/pairable after bluetoothd
+After=bluetooth.service
+BindsTo=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/venus-bluetooth-ready
+TimeoutStartSec=25
+RemainAfterExit=no

@@ -1,0 +1,219 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] remoteproc-pmic-glink
+
+remoteproc/pmic-glink/battmgr: venus power sequencing
+---
+--- a/drivers/remoteproc/qcom_q6v5.c
++++ b/drivers/remoteproc/qcom_q6v5.c
+@@ -31,7 +31,7 @@
+ 	ret = qmp_send(q6v5->qmp, "{class: image, res: load_state, name: %s, val: %s}",
+ 		       q6v5->load_state, enable ? "on" : "off");
+ 	if (ret)
+-		dev_err(q6v5->dev, "failed to toggle load state\n");
++		dev_dbg(q6v5->dev, "failed to toggle load state\n");
+ 
+ 	return ret;
+ }
+@@ -48,7 +48,7 @@
+ 
+ 	ret = icc_set_bw(q6v5->path, 0, UINT_MAX);
+ 	if (ret < 0) {
+-		dev_err(q6v5->dev, "failed to set bandwidth request\n");
++		dev_dbg(q6v5->dev, "failed to set bandwidth request\n");
+ 		return ret;
+ 	}
+ 
+@@ -64,7 +64,10 @@
+ 	q6v5->running = true;
+ 	q6v5->handover_issued = false;
+ 
+-	enable_irq(q6v5->handover_irq);
++	if (q6v5->handover_irq_off) {
++		enable_irq(q6v5->handover_irq);
++		q6v5->handover_irq_off = false;
++	}
+ 
+ 	return 0;
+ }
+@@ -78,7 +81,10 @@
+  */
+ int qcom_q6v5_unprepare(struct qcom_q6v5 *q6v5)
+ {
+-	disable_irq(q6v5->handover_irq);
++	if (!q6v5->handover_irq_off) {
++		disable_irq(q6v5->handover_irq);
++		q6v5->handover_irq_off = true;
++	}
+ 	q6v5_load_state_toggle(q6v5, false);
+ 
+ 	/* Disable interconnect vote, in case handover never happened */
+@@ -102,9 +108,9 @@
+ 
+ 	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
+ 	if (!IS_ERR(msg) && len > 0 && msg[0])
+-		dev_err(q6v5->dev, "watchdog received: %s\n", msg);
++		dev_dbg(q6v5->dev, "watchdog received: %s\n", msg);
+ 	else
+-		dev_err(q6v5->dev, "watchdog without message\n");
++		dev_dbg(q6v5->dev, "watchdog without message\n");
+ 
+ 	q6v5->running = false;
+ 	rproc_report_crash(q6v5->rproc, RPROC_WATCHDOG);
+@@ -123,9 +129,9 @@
+ 
+ 	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
+ 	if (!IS_ERR(msg) && len > 0 && msg[0])
+-		dev_err(q6v5->dev, "fatal error received: %s\n", msg);
++		dev_dbg(q6v5->dev, "fatal error received: %s\n", msg);
+ 	else
+-		dev_err(q6v5->dev, "fatal error without message\n");
++		dev_dbg(q6v5->dev, "fatal error without message\n");
+ 
+ 	q6v5->running = false;
+ 	rproc_report_crash(q6v5->rproc, RPROC_FATAL_ERROR);
+@@ -165,7 +171,11 @@
+ 	struct qcom_q6v5 *q6v5 = data;
+ 
+ 	if (q6v5->handover_issued) {
+-		dev_err(q6v5->dev, "Handover signaled, but it already happened\n");
++		dev_dbg(q6v5->dev, "Handover signaled, but it already happened\n");
++		if (!q6v5->handover_irq_off) {
++			disable_irq_nosync(irq);
++			q6v5->handover_irq_off = true;
++		}
+ 		return IRQ_HANDLED;
+ 	}
+ 
+@@ -176,6 +186,12 @@
+ 
+ 	q6v5->handover_issued = true;
+ 
++	/* One handover is enough; silence a firmware that keeps asserting it. */
++	if (!q6v5->handover_irq_off) {
++		disable_irq_nosync(irq);
++		q6v5->handover_irq_off = true;
++	}
++
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -312,6 +328,7 @@
+ 		return ret;
+ 	}
+ 	disable_irq(q6v5->handover_irq);
++	q6v5->handover_irq_off = true;
+ 
+ 	q6v5->stop_irq = platform_get_irq_byname(pdev, "stop-ack");
+ 	if (q6v5->stop_irq < 0)
+--- a/drivers/remoteproc/qcom_q6v5.h
++++ b/drivers/remoteproc/qcom_q6v5.h
+@@ -30,6 +30,7 @@
+ 	int stop_irq;
+ 
+ 	bool handover_issued;
++	bool handover_irq_off;
+ 
+ 	struct completion start_done;
+ 	struct completion stop_done;
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -281,7 +281,7 @@
+ }
+ 
+ static const struct rpmsg_device_id pmic_glink_rpmsg_id_match[] = {
+-	{.name = "PMIC_RTR_ADSP_APPS", .driver_data = true },
++	{.name = "PMIC_RTR_ADSP_APPS", .driver_data = false },
+ 	{.name = "PMIC_RTR_SOCCP_APPS", .driver_data = false },
+ 	{}
+ };
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -458,6 +458,9 @@
+ 	unsigned int prop;
+ 	int ret;
+ 
++	if (psp == POWER_SUPPLY_PROP_TIME_TO_FULL_AVG)
++		return -ENODATA;
++
+ 	if (psp >= ARRAY_SIZE(sm8350_bat_prop_map))
+ 		return -EINVAL;
+ 
+@@ -879,8 +882,6 @@
+ 	POWER_SUPPLY_PROP_CYCLE_COUNT,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL,
+-	POWER_SUPPLY_PROP_MODEL_NAME,
+-	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
+ 	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
+ 	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
+ 	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
+@@ -1376,7 +1377,8 @@
+ 	if (payload_len < sizeof(__le32)) {
+ 		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
+ 			 opcode, len);
+-		return;
++		battmgr->error = -ENODATA;
++		goto out_complete;
+ 	}
+ 
+ 	switch (opcode) {
+@@ -1384,11 +1386,8 @@
+ 		property = le32_to_cpu(resp->intval.property);
+ 		if (property == BATT_MODEL_NAME) {
+ 			if (payload_len != sizeof(resp->strval)) {
+-				dev_warn(battmgr->dev,
+-					 "invalid payload length for BATT_MODEL_NAME request: %zd\n",
+-					 payload_len);
+ 				battmgr->error = -ENODATA;
+-				return;
++				goto out_complete;
+ 			}
+ 		} else {
+ 			if (payload_len != sizeof(resp->intval)) {
+@@ -1396,7 +1395,7 @@
+ 					 "invalid payload length for %#x request: %zd\n",
+ 					 property, payload_len);
+ 				battmgr->error = -ENODATA;
+-				return;
++				goto out_complete;
+ 			}
+ 
+ 			battmgr->error = le32_to_cpu(resp->intval.result);
+@@ -1437,7 +1436,8 @@
+ 			break;
+ 		case BATT_TEMP:
+ 			val = le32_to_cpu(resp->intval.value);
+-			battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10);
++			/* Venus firmware reports temperature in 1e-5 degC */
++			battmgr->status.temperature = DIV_ROUND_CLOSEST(val, 10000);
+ 			break;
+ 		case BATT_TECHNOLOGY:
+ 			battmgr->info.technology = le32_to_cpu(resp->intval.value);
+@@ -1487,7 +1487,7 @@
+ 				 "invalid payload length for %#x request: %zd\n",
+ 				 property, payload_len);
+ 			battmgr->error = -ENODATA;
+-			return;
++			goto out_complete;
+ 		}
+ 
+ 		battmgr->error = le32_to_cpu(resp->intval.result);
+@@ -1528,7 +1528,7 @@
+ 				 "invalid payload length for %#x request: %zd\n",
+ 				 property, payload_len);
+ 			battmgr->error = -ENODATA;
+-			return;
++			goto out_complete;
+ 		}
+ 
+ 		battmgr->error = le32_to_cpu(resp->intval.result);
+@@ -1556,6 +1556,9 @@
+ 			break;
+ 		}
+ 		break;
++	case BATTMGR_BAT_CHARGE_TIME:
++		battmgr->status.charge_time = le32_to_cpu(resp->time);
++		break;
+ 	case BATTMGR_REQUEST_NOTIFICATION:
+ 	case BATTMGR_CHG_CTRL_LIMIT_EN:
+ 		battmgr->error = 0;

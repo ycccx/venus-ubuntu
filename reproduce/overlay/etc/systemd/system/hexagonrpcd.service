@@ -1,0 +1,12 @@
+[Unit]
+Description=Qualcomm HexagonFS daemon for SLPI sensors
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /root/qcom/sm8350/Xiaomi/venus
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

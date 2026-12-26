@@ -1,0 +1,8 @@
+{
+  "uuid": "venus-osk-auto@venus.local",
+  "name": "Venus Auto OSK",
+  "description": "Open the native GNOME on-screen keyboard when a Wayland text field gets input focus, never while the user is scrolling (tap-vs-drag gate, bottom-edge OSK gesture disabled), suppress auto-OSK whenever a real hardware keyboard is connected or a GNOME Remote Desktop session is active (including with native tablet touch-mode on), make the OSK delete key send a native BackSpace key event for Chromium/Wayland apps, and ignore app auto-capitalization hints so the OSK never jumps to uppercase by itself.",
+  "shell-version": ["50", "50.1"],
+  "session-modes": ["user", "unlock-dialog"],
+  "version": 12
+}

@@ -1,0 +1,7 @@
+[Unit]
+Description=Venus adaptive idle suspend (background-activity aware)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/venus-idle-suspend

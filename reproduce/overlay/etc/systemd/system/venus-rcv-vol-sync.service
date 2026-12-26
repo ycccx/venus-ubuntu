@@ -1,0 +1,13 @@
+[Unit]
+Description=Mirror main Digital PCM volume to RCV speaker (stock equal-drive balance)
+After=venus-audio.service
+Wants=venus-audio.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/venus-rcv-vol-sync
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

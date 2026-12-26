@@ -1,0 +1,22 @@
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -243,7 +243,7 @@
+ 	GVariantBuilder props_builder;
+ 	GVariant *props_changed = NULL;
+ 
+-	g_return_if_fail (destination_bus_name != NULL);
++	/* destination_bus_name == NULL broadcasts to all listeners */
+ 
+ 	g_variant_builder_init (&props_builder, G_VARIANT_TYPE ("a{sv}"));
+ 
+@@ -808,6 +808,10 @@
+ 
+ 	send_dbus_event (data, PROP_ALL);
+ 	send_dbus_event (data, PROP_ALL_COMPASS);
++	/* Also broadcast capability changes to listeners that have not yet
++	 * claimed a sensor (Mutter caches HasAccelerometer from the initial
++	 * GetAll and only claims after seeing HasAccelerometer=true). */
++	send_dbus_event_for_client (data, NULL, PROP_ALL);
+ 	return;
+ 
+ bail:

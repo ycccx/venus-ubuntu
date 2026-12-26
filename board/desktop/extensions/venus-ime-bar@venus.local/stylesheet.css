@@ -1,0 +1,73 @@
+/* venus-ime-bar@venus.local: Android-style candidate bar above the OSK. */
+.venus-ime-bar {
+  background-color: rgba(28, 28, 32, 0.94);
+  border-radius: 16px;
+  padding: 4px 6px 4px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  spacing: 5px;
+}
+
+.venus-ime-candidates {
+  spacing: 4px;
+}
+
+.venus-ime-candidate {
+  min-height: 44px;
+  border-radius: 11px;
+  background-color: rgba(255, 255, 255, 0.10);
+  padding: 0 4px 0 4px;
+  color: #ffffff;
+}
+
+.venus-ime-candidate:hover {
+  background-color: rgba(255, 255, 255, 0.18);
+}
+
+.venus-ime-candidate-selected {
+  background-color: rgba(233, 84, 32, 0.85);
+  border: 1px solid rgba(255, 190, 150, 0.85);
+}
+
+.venus-ime-candidate-inner {
+  spacing: 4px;
+}
+
+.venus-ime-candidate-index {
+  font-size: 8pt;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.venus-ime-candidate-selected .venus-ime-candidate-index {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.venus-ime-candidate-text {
+  font-size: 13pt;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.venus-ime-page-btn {
+  min-width: 46px;
+  min-height: 44px;
+  border-radius: 11px;
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.venus-ime-page-btn:hover {
+  background-color: rgba(255, 255, 255, 0.24);
+}
+
+.venus-ime-page-btn-disabled {
+  background-color: rgba(255, 255, 255, 0.04);
+  color: rgba(255, 255, 255, 0.25);
+}
+
+.venus-ime-page-icon {
+  color: #ffffff;
+}
+
+.venus-ime-page-btn-disabled .venus-ime-page-icon {
+  color: rgba(255, 255, 255, 0.25);
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check whether the phone is idle and safe to suspend every 2 minutes
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=2min
+AccuracySec=30s
+Unit=venus-idle-suspend.service
+
+[Install]
+WantedBy=timers.target

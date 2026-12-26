@@ -1,0 +1,18 @@
+#!/bin/bash
+# venus-firstboot - one-time setup, the first time this filesystem is booted on the phone:
+#   * grow the root filesystem to the whole partition (the shipped image is smaller)
+set -u
+mark=/var/lib/venus/firstboot-done
+log() { logger -t venus-firstboot -- "$*"; echo "venus-firstboot: $*"; }
+[ -e "$mark" ] && exit 0
+
+src=$(findmnt -n -o SOURCE /)
+if [ -n "$src" ] && resize2fs "$src" >/dev/null 2>&1; then
+    log "root filesystem grown to the whole partition: $(df -h / | tail -n 1)"
+else
+    log "could not grow the root filesystem ($src)"
+fi
+
+install -d /var/lib/venus
+touch "$mark"
+exit 0

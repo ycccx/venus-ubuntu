@@ -1,0 +1,10 @@
+{
+  "uuid": "venus-power-menu@venus.local",
+  "name": "Venus Ubuntu-style Power Menu",
+  "description": "Full-screen power overlay for the Xiaomi 11 Venus: opens immediately with a dark scrim, then captures one frozen stage frame with a timeout and shows a static ACTOR-mode blurred texture when ready; offers four rows confirmed by swiping right (睡眠 / 关机 / 重启 / Fastboot), orange danger accent for 关机, tap outside or Esc to cancel. Portrait 4x1 and landscape 2x2 tile layouts are prebuilt and switched by visibility. Available on the lock screen so a long power press can open it directly from screen-off. Exposes org.venus.PowerMenu.Open for venus-powerkey.",
+  "shell-version": ["50", "50.1"],
+  "session-modes": ["user", "unlock-dialog"],
+  "url": "https://localhost/",
+  "version": 9
+}
+

@@ -1,0 +1,25 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] serial-geni
+
+tty: qcom_geni_serial: venus console fixes
+---
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1202,15 +1202,13 @@
+ 	int ret;
+ 
+ 	proto = geni_se_read_proto(&port->se);
+-	if (proto == GENI_SE_INVALID_PROTO) {
++	if (proto != GENI_SE_UART) {
++		dev_info(uport->dev, "Reloading UART firmware, previous proto: %d\n", proto);
+ 		ret = geni_load_se_firmware(&port->se, GENI_SE_UART);
+ 		if (ret) {
+ 			dev_err(uport->dev, "UART firmware load failed ret: %d\n", ret);
+ 			return ret;
+ 		}
+-	} else if (proto != GENI_SE_UART) {
+-		dev_err(uport->dev, "Invalid FW loaded, proto: %d\n", proto);
+-		return -ENXIO;
+ 	}
+ 
+ 	qcom_geni_serial_stop_rx(uport);

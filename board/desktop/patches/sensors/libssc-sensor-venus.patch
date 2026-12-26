@@ -1,0 +1,72 @@
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -199,7 +199,7 @@
+ 		return;
+ 	}
+ 
+-	g_info ("Enabling sensor (%" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT ") in '%s' mode", priv->uid_high, priv->uid_low, priv->stream_type == SSC_STREAM_TYPE_CONTINUOUS? "continuous" : "on-change");
++	g_info ("Enabling sensor (%" G_GUINT64_FORMAT " %" G_GUINT64_FORMAT ") in '%s' mode", priv->uid_high, priv->uid_low, (priv->stream_type == SSC_STREAM_TYPE_CONTINUOUS ? "continuous" : (priv->stream_type == SSC_STREAM_TYPE_ON_CHANGE ? "on-change" : "single-output")));
+ 
+ 	/*
+ 	 * Sensors which support continuous streaming need a sample rate,
+@@ -226,7 +226,7 @@
+ 	 * Sensors which support on-change do not need any configuration,
+ 	 * only a different message ID to enable them.
+ 	 */
+-	} else if (priv->stream_type == SSC_STREAM_TYPE_ON_CHANGE) {
++	} else if (priv->stream_type == SSC_STREAM_TYPE_ON_CHANGE || priv->stream_type == SSC_STREAM_TYPE_SINGLE_OUTPUT) {
+ 		msg_id = SSC_MSG_REQUEST_ENABLE_REPORT_ON_CHANGE;
+ 	} else
+ 		g_assert_not_reached ();
+@@ -428,7 +428,7 @@
+ 		g_debug ("  name: %s", priv->name);
+ 		g_debug ("  vendor: %s", priv->vendor);
+ 		g_debug ("  data-type: %s", priv->data_type);
+-		g_debug ("  stream-type: %s", priv->stream_type == SSC_STREAM_TYPE_CONTINUOUS ? "continuous" : "on-change");
++		g_debug ("  stream-type: %s", (priv->stream_type == SSC_STREAM_TYPE_CONTINUOUS ? "continuous" : (priv->stream_type == SSC_STREAM_TYPE_ON_CHANGE ? "on-change" : "single-output")));
+ 		g_debug ("  sample-rate: %f Hz", priv->sample_rate);
+ 		g_debug ("  available: %s", priv->available ? "yes" : "no");
+ 		if (mount_matrix_attribute_populated) {
+@@ -859,27 +859,27 @@
+ 	g_object_class_install_property (object_class, PROP_DATA_TYPE, properties[PROP_DATA_TYPE]);
+ 
+ 	properties[PROP_STREAM_TYPE] =
+-		g_param_spec_string (SSC_SENSOR_STREAM_TYPE,
+-				     "Stream type",
+-				     "The stream type supported by the sensor.",
+-				     NULL,
+-				     G_PARAM_READABLE);
++		g_param_spec_uint (SSC_SENSOR_STREAM_TYPE,
++				   "Stream type",
++				   "The stream type supported by the sensor.",
++				   0, G_MAXUINT, SSC_STREAM_TYPE_CONTINUOUS,
++				   G_PARAM_READABLE);
+ 	g_object_class_install_property (object_class, PROP_STREAM_TYPE, properties[PROP_STREAM_TYPE]);
+ 
+ 	properties[PROP_AVAILABLE] =
+-		g_param_spec_string (SSC_SENSOR_AVAILABLE,
+-				     "Availability",
+-				     "If the sensor is available for measurements.",
+-				     NULL,
+-				     G_PARAM_READABLE);
++		g_param_spec_boolean (SSC_SENSOR_AVAILABLE,
++				      "Availability",
++				      "If the sensor is available for measurements.",
++				      FALSE,
++				      G_PARAM_READABLE);
+ 	g_object_class_install_property (object_class, PROP_AVAILABLE, properties[PROP_AVAILABLE]);
+ 
+ 	properties[PROP_SAMPLE_RATE] =
+-		g_param_spec_string (SSC_SENSOR_SAMPLE_RATE,
+-				     "Sample rate",
+-				     "The sample rate in Hz supported by the sensor.",
+-				     NULL,
+-				     G_PARAM_READABLE);
++		g_param_spec_float (SSC_SENSOR_SAMPLE_RATE,
++				    "Sample rate",
++				    "The sample rate in Hz supported by the sensor.",
++				    0.0, G_MAXFLOAT, 0.0,
++				    G_PARAM_READABLE);
+ 	g_object_class_install_property (object_class, PROP_SAMPLE_RATE, properties[PROP_SAMPLE_RATE]);
+ 
+ 	properties[PROP_MOUNT_MATRIX] =

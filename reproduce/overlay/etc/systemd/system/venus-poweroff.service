@@ -1,0 +1,39 @@
+#!/bin/sh
+# venus-poweroff - real power off for venus (user decision 2026-12-21 19:08).
+#
+# Root cause (experiment G, 2026-12-21 19:02, verified on the phone): while a
+# remoteproc (ADSP) is running, the firmware turns PSCI SYSTEM_OFF into a warm
+# reset - the phone comes back in ~15 s with DRAM intact.  With the remoteprocs
+# stopped, the same call really cuts power (black, keys dead, no Wi-Fi/USB,
+# stays off; plugging USB boots it - the 12-14 behaviour).
+#
+# The vinit RAM environment always powered off because it never started ADSP.
+#
+# This unit runs BEFORE the system power-off target and stops every remoteproc
+# holder, then the remoteprocs themselves.  After ADSP stops the PMIC glink
+# channel is gone for good (battmgr/audio/sensors all dead, no restart path),
+# so this unit must only ever run as part of an actual power-off.
+#
+# Order matters:
+#   1. stop hexagonrpcd + iio-sensor-proxy (they hold /dev/fastrpc-*, and
+#      rproc_shutdown() silently does nothing while a reference is held:
+#      atomic_dec_and_test(&rproc->power) must hit 0);
+#   2. stop every remoteproc (adsp, slpi - anything in /sys/class/remoteproc);
+#   3. nothing after this point may talk to battmgr - it is already dead.
+
+[Unit]
+Description=Venus: stop remoteprocs so SYSTEM_OFF really powers off (exp G 2026-12-21)
+Documentation=file:///usr/local/sbin/venus-poweroff-stop-dsp
+DefaultDependencies=no
+After=systemd-user-sessions.service
+# runs inside the poweroff transaction, before the final unmounts
+Before=poweroff.target shutdown.target halt.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/venus-poweroff-stop-dsp
+
+[Install]
+WantedBy=poweroff.target

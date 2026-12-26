@@ -1,0 +1,45 @@
+#!/bin/sh
+# venus-zram-tune - adapt swap aggressiveness to current memory pressure.
+# Runs every 15 s from venus-zram-tune.timer; writes only on change.
+set -e
+
+SWAP_SYS=/proc/sys/vm/swappiness
+PAGE_CLUSTER=/proc/sys/vm/page-cluster
+
+[ -r "$SWAP_SYS" ] || exit 0
+
+total=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+avail=$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)
+[ "${total:-0}" -gt 0 ] || exit 0
+pct=$(( avail * 100 / total ))
+
+psi=0
+if [ -r /proc/pressure/memory ]; then
+    psi=$(awk 'NR==1 { for (i=1; i<=NF; i++) if ($i ~ /^avg10=/) { split($i,a,"="); print a[2]; exit } }' /proc/pressure/memory)
+fi
+psi_int=$(awk -v p="${psi:-0}" 'BEGIN { printf "%d", p * 100 }')
+
+# More free memory -> relaxed swapping; tighter memory/PSI -> swap earlier so
+# anonymous pages land in zram before page cache is dropped or OOM looms.
+if [ "$pct" -lt 8 ] || [ "${psi_int:-0}" -ge 1000 ]; then
+    want=200
+elif [ "$pct" -lt 15 ] || [ "${psi_int:-0}" -ge 500 ]; then
+    want=170
+elif [ "$pct" -lt 25 ] || [ "${psi_int:-0}" -ge 200 ]; then
+    want=140
+elif [ "$pct" -lt 40 ] || [ "${psi_int:-0}" -ge 50 ]; then
+    want=120
+else
+    want=100
+fi
+
+cur=$(cat "$SWAP_SYS" 2>/dev/null || echo 0)
+if [ "$cur" != "$want" ]; then
+    echo "$want" > "$SWAP_SYS" 2>/dev/null || true
+    logger -t venus-zram-tune "swappiness $cur -> $want (avail ${pct}%, psi_avg10 ${psi:-0})" 2>/dev/null || true
+fi
+
+# Keep swap-in requests single-page on zram unless the admin chose otherwise.
+if [ "$(cat "$PAGE_CLUSTER" 2>/dev/null || echo 0)" != "0" ]; then
+    echo 0 > "$PAGE_CLUSTER" 2>/dev/null || true
+fi

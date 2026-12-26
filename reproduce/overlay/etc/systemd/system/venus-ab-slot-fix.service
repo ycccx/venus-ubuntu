@@ -1,0 +1,14 @@
+[Unit]
+Description=Mark active Venus A/B slot boot_b successful in GPT attributes
+Documentation=file:/usr/local/sbin/venus-ab-slot-fix
+After=local-fs.target venus-disk-guard.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/venus-ab-slot-fix --repair
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

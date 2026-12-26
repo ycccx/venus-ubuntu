@@ -1,0 +1,46 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] bluetooth-qca
+
+bluetooth: hci_qca: venus power sequencing
+---
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -2360,8 +2360,12 @@
+ }
+ 
+ static int qca_init_regulators(struct qca_power *qca,
+-				const struct qca_vreg *vregs, size_t num_vregs)
++				const struct qca_vreg *vregs, size_t num_vregs,
++				enum qca_btsoc_type soc_type)
+ {
++	static const unsigned int wcn6855_voltages[] = {
++		1008000, 1008000, 1344000, 1344000, 2800000, 1888000,
++	};
+ 	struct regulator_bulk_data *bulk;
+ 	int ret;
+ 	int i;
+@@ -2381,6 +2385,15 @@
+ 		ret = regulator_set_load(bulk[i].consumer, vregs[i].load_uA);
+ 		if (ret)
+ 			return ret;
++		if (soc_type == QCA_WCN6855) {
++			if (num_vregs != ARRAY_SIZE(wcn6855_voltages))
++				return -EINVAL;
++			ret = regulator_set_voltage(bulk[i].consumer,
++						    wcn6855_voltages[i],
++						    wcn6855_voltages[i]);
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	qca->vreg_bulk = bulk;
+@@ -2472,7 +2485,7 @@
+ 
+ 		qcadev->bt_power->dev = &serdev->dev;
+ 		err = qca_init_regulators(qcadev->bt_power, data->vregs,
+-					  data->num_vregs);
++					  data->num_vregs, data->soc_type);
+ 		if (err) {
+ 			BT_ERR("Failed to init regulators:%d", err);
+ 			return err;

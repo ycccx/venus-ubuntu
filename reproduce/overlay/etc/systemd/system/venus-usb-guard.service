@@ -1,0 +1,14 @@
+[Unit]
+Description=Venus USB gadget self-healing (re-arm on cable change, recover a stuck enumeration)
+Documentation=file:/usr/local/sbin/venus-usb-guard
+After=venus-usb-net.service venus-usb-console.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/venus-usb-guard
+SyslogIdentifier=venus-usb-guard
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

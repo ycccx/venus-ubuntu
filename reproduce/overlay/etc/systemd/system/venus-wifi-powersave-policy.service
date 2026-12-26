@@ -1,0 +1,15 @@
+[Unit]
+Description=Venus: Wi-Fi power save only on battery with no RDP session (user decision 2026-12-21)
+Documentation=file:///usr/local/sbin/venus-wifi-powersave-policy
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/venus-wifi-powersave-policy
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

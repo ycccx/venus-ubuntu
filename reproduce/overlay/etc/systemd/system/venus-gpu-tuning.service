@@ -1,0 +1,11 @@
+[Unit]
+Description=Tune Venus GPU devfreq polling interval (faster ramp for UI bursts)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do if [ -w /sys/class/devfreq/3d00000.gpu/polling_interval ]; then echo 20 > /sys/class/devfreq/3d00000.gpu/polling_interval; exit 0; fi; sleep 1; done; exit 0'
+
+[Install]
+WantedBy=multi-user.target

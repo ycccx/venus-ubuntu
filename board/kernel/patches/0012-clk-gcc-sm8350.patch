@@ -1,0 +1,45 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] clk-gcc-sm8350
+
+clk: qcom: gcc-sm8350: venus clock fixes
+---
+--- a/drivers/clk/qcom/gcc-sm8350.c
++++ b/drivers/clk/qcom/gcc-sm8350.c
+@@ -3416,12 +3416,29 @@
+ 	},
+ };
+ 
++/*
++ * VENUS_V39: keep the PCIe GDSCs powered across a system suspend.
++ *
++ * The PCIe controller lives in this domain.  During s2idle the genpd core
++ * powers a domain off as soon as all of its devices are suspended, which
++ * wipes every register of the controller - including the MSI doorbell RAM
++ * that the WCN6855 writes its interrupts into.  The venus VENUS_V31 patch
++ * keeps the controller in D0 and skips its suspend/resume, so nothing
++ * re-initialises those registers afterwards and the first MSI after the
++ * resume comes out of a half-dead controller: the PCIe core reports a fatal
++ * error and the SoC resets (measured 2026-12-20; "suspend turns into a
++ * reboot", and the same asymmetry makes "poweroff" hang in the kernel).
++ *
++ * Marking the GDSC always-on (like other Qualcomm GCC drivers do for their
++ * always-on rails) keeps the controller state valid across the sleep.
++ */
+ static struct gdsc pcie_0_gdsc = {
+ 	.gdscr = 0x6b004,
+ 	.pd = {
+ 		.name = "pcie_0_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_OFF_ON,
++	.flags = ALWAYS_ON,
+ };
+ 
+ static struct gdsc pcie_1_gdsc = {
+@@ -3430,6 +3447,7 @@
+ 		.name = "pcie_1_gdsc",
+ 	},
+ 	.pwrsts = PWRSTS_OFF_ON,
++	.flags = ALWAYS_ON,
+ };
+ 
+ static struct gdsc ufs_card_gdsc = {

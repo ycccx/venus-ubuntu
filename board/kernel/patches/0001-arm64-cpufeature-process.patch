@@ -1,0 +1,45 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] arm64-cpufeature-process
+
+arm64: venus specific cpufeature and process tweaks
+---
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -2655,7 +2655,12 @@
+ 	{
+ 		.desc = "32-bit EL1 Support",
+ 		.capability = ARM64_HAS_32BIT_EL1,
+-		.type = ARM64_CPUCAP_SYSTEM_FEATURE,
++		/* venus: A55 little cores support 32-bit EL1 but the
++		 * Cortex-X1/A78 big cores are AArch64-only at EL1.  Allow a
++		 * late CPU to lack it, otherwise CPU4-7 die early with
++		 * "Detected conflict for capability 4 (32-bit EL1 Support)".
++		 */
++		.type = ARM64_CPUCAP_SYSTEM_FEATURE | ARM64_CPUCAP_OPTIONAL_FOR_LATE_CPU,
+ 		.matches = has_cpuid_feature,
+ 		ARM64_CPUID_FIELDS(ID_AA64PFR0_EL1, EL1, AARCH32)
+ 	},
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -30,6 +30,7 @@
+ #include <linux/cpu.h>
+ #include <linux/elfcore.h>
+ #include <linux/pm.h>
++#include <linux/venus_pm_trace.h>
+ #include <linux/tick.h>
+ #include <linux/utsname.h>
+ #include <linux/uaccess.h>
+@@ -113,9 +114,13 @@
+  */
+ void machine_power_off(void)
+ {
++	venus_pm_trace("mpo: enter");
+ 	local_irq_disable();
++	venus_pm_trace("mpo: irq disabled");
+ 	smp_send_stop();
++	venus_pm_trace("mpo: smp stopped");
+ 	do_kernel_power_off();
++	venus_pm_trace("mpo: do_kernel_power_off returned");
+ }
+ 
+ /*

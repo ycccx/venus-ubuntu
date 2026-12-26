@@ -1,0 +1,17 @@
+[Unit]
+Description=Use s2idle as the system suspend mode (and disable PM async)
+Documentation=file:///sys/power/mem_sleep
+DefaultDependencies=no
+After=sysinit.target
+Before=sleep.target
+ConditionPathExists=/sys/power/mem_sleep
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# pm_async=0 is the first-line workaround for the 7.2.6 async noirq resume
+# hang seen after alarmtimer.0.auto (see HANDOFF-PERSIST-20261214-NIGHT §4.53).
+ExecStart=/bin/sh -c 'echo s2idle > /sys/power/mem_sleep; if [ -w /sys/power/pm_async ]; then echo 0 > /sys/power/pm_async; fi'
+
+[Install]
+WantedBy=basic.target

@@ -1,0 +1,91 @@
+#!/bin/bash
+# venus-audio-manual - bring up the sound card on purpose.
+#
+# venus-audio.service runs this at boot so GNOME/PipeWire have a sound card.
+# It loads the sound-card drivers and sets a clean, safe baseline; playing
+# anything is still a separate, deliberate step.  Can also be run by hand:
+#     sudo /usr/local/sbin/venus-audio-manual
+#
+# 2026-12-17 audio baseline (clean ASP path + PipeWire smart filter):
+#   - Playback stays on direct ASP (PCM Source=ASP, DSP1 preload off).  The
+#     DSP1 Protection path (v85) brought back audible "滋滋" hiss at higher
+#     volume; the protection firmware here has no vendor spk-cali calibration,
+#     so it is kept off until calibration is solved.  The PipeWire smart
+#     filter's look-ahead limiter is the current software safeguard.
+#   - DRE off on both amps (clean baseline; stock config has it on, isolate
+#     before enabling).
+#   - 30 ms Soft Ramp on both amps (eliminates start/stop pop, confirmed by ear).
+#   - Analog PCM Volume 20 on both (amp hardware max 20/20 = +2 dB over stock 18/18; tested 2026-12-16).
+#   - Digital PCM Volume initial 600 (-27 dB) as safe boot fallback; once the
+#     GNOME/WirePlumber session starts it restores the saved sink volume using
+#     the stock speaker curve (up to raw 817 = 0 dB), and venus-rcv-vol-sync
+#     mirrors the same raw value to RCV so both speakers track equally.
+#   - TDM RX_1 (0x9022, slot 1) is the only port that drives the shared TDM data
+#     line into both CS35L41 amps (3-0040 main + 3-0042 RCV); RX_0 does not send
+#     data and is mutually exclusive with RX_1.
+#   - PipeWire system-wide smart filter venus-speaker-fx.conf supplies EQ,
+#     gentle compression and a -0.5 dBFS look-ahead limiter before the TDM link.
+set -u
+FAILED=()
+log() { echo "venus-audio-manual: $*"; logger -t venus-audio-manual -- "$*" 2>/dev/null || true; }
+bad() { log "ERROR: $*"; FAILED+=("$*"); }
+mod() { modprobe "$@" 2>&1 | logger -t venus-audio-manual -p user.err 2>/dev/null; [ "${PIPESTATUS[0]}" -eq 0 ]; }
+load() { local m; for m in "$@"; do mod "$m" || bad "modprobe $m"; done; }
+wait_for() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1; }
+
+# The TDM parameters live in /etc/modprobe.d/venus-audio.conf.
+load i2c-qcom-geni soundwire-bus regmap-sdw cs_dsp pinctrl-lpass-lpi pinctrl-sc7280-lpass-lpi \
+     soundwire-qcom snd-soc-cs35l41-lib snd-soc-wm-adsp snd-soc-cs35l41 snd-soc-cs35l41-i2c \
+     snd-soc-lpass-macro-common snd-soc-lpass-rx-macro snd-soc-lpass-tx-macro \
+     snd-soc-lpass-va-macro snd-soc-lpass-wsa-macro snd-soc-wcd-classh snd-soc-wcd-common \
+     snd-soc-wcd-mbhc snd-soc-wcd938x-sdw snd-soc-wcd938x snd-soc-wsa883x snd-q6dsp-common \
+     q6core q6afe q6adm q6afe-clocks q6afe-dai snd-q6apm \
+     q6routing q6asm q6asm-dai q6prm q6prm-clocks snd-soc-lpass-platform snd-soc-lpass-cpu \
+     snd-soc-qcom-common snd-soc-qcom-sdw snd-soc-sm8250 snd-soc-sm8350
+has_pcm() { [ -n "$(ls /dev/snd/pcm* 2>/dev/null)" ]; }
+if wait_for 15 has_pcm; then
+    CARD=$(sed -n 's/^ *\([0-9]\) \[.*Venus.*/\1/p' /proc/asound/cards 2>/dev/null | head -n 1)
+    CARD=${CARD:-0}
+    log "sound card $CARD: $(head -n 2 /proc/asound/cards | tr '\n' ' ')"
+    levels=(
+        "Analog PCM Volume" 20
+        "RCV Analog PCM Volume" 20
+        "Digital PCM Volume" 600
+        "RCV Digital PCM Volume" 600
+        "PCM Soft Ramp" 7
+        "RCV PCM Soft Ramp" 7
+        "DRE Switch" off
+        "RCV DRE Switch" off
+        "PCM Source" ASP
+        "RCV PCM Source" ASP
+        "DSP1 Preload Switch" off
+        "RCV DSP1 Preload Switch" off
+        "TERT_TDM_RX_0 Audio Mixer MultiMedia1" 0
+        "TERT_TDM_RX_1 Audio Mixer MultiMedia1" 1
+    )
+    for ((i = 0; i < ${#levels[@]}; i += 2)); do
+        amixer -q -c "$CARD" cset "name='${levels[i]}'" "${levels[i + 1]}" >/dev/null 2>&1 \
+            || bad "mixer control ${levels[i]}"
+    done
+else
+    CARD=?
+    bad "sound card did not register"
+fi
+# Keep the playback path on clean ASP.  DSP1 preload stays off; the v85
+# auto-restore parameter must also be 0 so a later DAPM power-up does not
+# silently switch back to the uncalibrated DSP1 path.
+DPARAM=/sys/module/snd_soc_cs35l41/parameters/pcm_source_dsp
+if [ -w "$DPARAM" ]; then
+    echo 0 > "$DPARAM" 2>/dev/null || bad "cannot write $DPARAM"
+fi
+if [ -x /usr/local/sbin/venus-cspl-prot ]; then
+    /usr/local/sbin/venus-cspl-prot --off >/dev/null 2>&1 || true
+fi
+amixer -q -c "$CARD" cset numid=43 0 >/dev/null 2>&1 || true
+amixer -q -c "$CARD" cset numid=51 0 >/dev/null 2>&1 || true
+log "DSP1 protection disabled; playback on clean ASP path"
+if [ ${#FAILED[@]} -ne 0 ]; then
+    log "finished with ${#FAILED[@]} problem(s): ${FAILED[*]}"
+    exit 1
+fi
+log "audio is up (card ${CARD:-?}); nothing was played"

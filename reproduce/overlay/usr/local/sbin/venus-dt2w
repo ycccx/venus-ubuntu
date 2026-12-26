@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""venus-dt2w: screen-off double-tap wake helper for Xiaomi 11 (venus).
+
+Screen-off detection watches BOTH:
+  - `/sys/class/backlight/*/bl_power` (0 = unblanked, non-zero = blanked /
+    powerdown).  `venus-powerkey` toggles the panel via this node on GNOME
+    Wayland, so DPMS alone stays "On" for power-key screen-off.
+  - `/sys/class/drm/card0-DSI-1/dpms` ("Off" = GNOME DPMS blank).
+
+On screen off it writes 1 to the touch driver's `double_tap` sysfs attribute
+(ST FTS gesture mask bit5 + SCAN_MODE_LOW_POWER); on screen on it writes 0
+(gesture mask off + SCAN_MODE_ACTIVE).
+
+It also reads the touchscreen evdev node; when the driver reports KEY_WAKEUP
+from a hardware double-tap, it unblanks the backlight (`bl_power=0`, same
+path as the power key) and injects KEY_WAKEUP through ydotool for GNOME's
+DPMS/screensaver state.
+"""
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+DPMS_PATH = "/sys/class/drm/card0-DSI-1/dpms"
+TOUCH_NAME = "venus-fts-ts"
+DT2W_PATH = "/sys/bus/spi/devices/spi0.0/double_tap"
+EV_KEY = 1
+KEY_WAKEUP = 143
+EVENT_FMT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+VENUS_UID = 1000
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def find_event_node():
+    for path in glob.glob("/sys/class/input/event*/device/name"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                if f.read().strip() == TOUCH_NAME:
+                    ev = path.split("/")[4]
+                    return "/dev/input/" + ev
+        except OSError:
+            pass
+    return None
+
+
+def read_dpms():
+    try:
+        with open(DPMS_PATH) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def read_backlight():
+    """Return (bl_power_path, int_value) for the first backlight device."""
+    for path in sorted(glob.glob("/sys/class/backlight/*/bl_power")):
+        try:
+            with open(path) as f:
+                return path, int(f.read().strip(), 0)
+        except (OSError, ValueError):
+            pass
+    return None, None
+
+
+def screen_is_off():
+    dpms = read_dpms()
+    _bl_path, bl = read_backlight()
+    if dpms == "Off":
+        return True
+    if bl is not None and bl != 0:
+        return True
+    return False
+
+
+def state_desc():
+    dpms = read_dpms()
+    bl_path, bl = read_backlight()
+    return "dpms=%s bl_power=%s(%s)" % (
+        dpms, bl if bl is not None else "?", bl_path or "none")
+
+
+def set_gesture(enabled):
+    """Apply the gesture mode; True if the driver accepted the write."""
+    try:
+        with open(DT2W_PATH, "w") as f:
+            f.write("1\n" if enabled else "0\n")
+        log("double_tap=%d (%s)" % (1 if enabled else 0, state_desc()))
+        return True
+    except OSError as e:
+        log("write %s failed: %s" % (DT2W_PATH, e))
+        return False
+
+
+def wake_screen():
+    bl_path, bl = read_backlight()
+    if bl_path and bl != 0:
+        try:
+            with open(bl_path, "w") as f:
+                f.write("0\n")
+            log("hardware double-tap -> backlight unblank (%s bl_power 0)" % bl_path)
+        except OSError as e:
+            log("write %s failed: %s" % (bl_path, e))
+    # ydotool's combined "key CODE" never delivers the key-up on this build
+    # (measured 2026-12-19: the kernel only sees the press).  The virtual keyboard
+    # then keeps the key pressed, GNOME repeats it every 30 ms and treats every
+    # repeat as user activity, so the idle time never passes ~29 ms and the
+    # screen never blanks again until ydotoold stops.  Press and release are two
+    # explicit requests instead.
+    for value in ("1", "0"):
+        cmd = [
+            "runuser", "-u", "venus", "--", "env",
+            "XDG_RUNTIME_DIR=/run/user/1000",
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+            "ydotool", "key", "%d:%s" % (KEY_WAKEUP, value),
+        ]
+        try:
+            subprocess.run(cmd, timeout=3, check=False)
+        except Exception as e:  # noqa: BLE001
+            log("wake_screen failed: %s" % e)
+            return
+        time.sleep(0.04)
+    log("hardware double-tap -> injected KEY_WAKEUP")
+
+
+def main():
+    if "--test-wake" in sys.argv:
+        wake_screen()
+        return 0
+    last_off = None
+    fd = -1
+    ev_path = None
+    log("started; %s touch=%s" % (state_desc(), DT2W_PATH))
+    # Avoid waiting for the first state edge: apply current state right away.
+    while True:
+        off = screen_is_off()
+        if off != last_off:
+            # Only trust the state once the driver has it; otherwise retry, so a
+            # vanished attribute (driver reload) cannot leave the chip in the
+            # wrong scan mode until the next screen edge.
+            if set_gesture(off):
+                last_off = off
+            else:
+                time.sleep(1)
+
+        if fd < 0:
+            ev_path = find_event_node()
+            if ev_path:
+                try:
+                    fd = os.open(ev_path, os.O_RDONLY | os.O_NONBLOCK)
+                    log("opened %s" % ev_path)
+                except OSError as e:
+                    log("open %s failed: %s" % (ev_path, e))
+                    time.sleep(0.5)
+                    continue
+            else:
+                time.sleep(0.25)
+                continue
+
+        try:
+            r, _, _ = select.select([fd], [], [], 0.25)
+        except OSError:
+            r = []
+        if r:
+            try:
+                data = os.read(fd, EVENT_SIZE * 64)
+            except OSError:
+                data = b""
+            if not data:
+                # device vanished (module reload); reopen next loop
+                try:
+                    os.close(fd)
+                finally:
+                    fd = -1
+                last_off = None
+                time.sleep(0.25)
+                continue
+            for off_idx in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+                _sec, _usec, ev_type, code, value = struct.unpack(
+                    EVENT_FMT, data[off_idx:off_idx + EVENT_SIZE])
+                if ev_type == EV_KEY and code == KEY_WAKEUP and value == 1:
+                    wake_screen()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

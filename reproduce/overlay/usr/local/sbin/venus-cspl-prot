@@ -1,0 +1,89 @@
+#!/bin/bash
+# venus-cspl-prot - silently preload both CS35L41 DSP1 protection firmware and
+# arm the vendor playback delta (spk1 -> 2-0040 main, spk2 -> 2-0042 RCV).
+#
+# Requires: v73 or newer snd-soc-cs35l41 module (cspl debugfs + CLASS H routed
+# through PCM Source) already loaded.  No PCM stream is opened and no sound is
+# played.  DSP1 stays in preload state (booted=Y, running=N) until playback
+# starts; CSPL_COMMAND=8 is left pending for the protection algorithm.
+#
+# Usage: venus-cspl-prot [--asp|--dsp|--off]
+#   --asp (default)  preload/delta only; leave PCM Source on direct ASP path
+#   --dsp            also select PCM Source=DSP so playback runs DSP1 protection
+#   --off            select PCM Source=ASP and unload DSP1 (clean baseline)
+set -u
+ROUTE="${1:---asp}"
+case "$ROUTE" in
+    --asp|asp) ROUTE_VAL=0 ;;
+    --dsp|dsp|--on|on) ROUTE_VAL=1 ;;
+    --off|off) ROUTE_VAL=0; OFF=1 ;;
+    *) echo "usage: $0 [--asp|--dsp|--off]"; exit 2 ;;
+esac
+ROOT="/sys/kernel/debug/asoc/Venus CS35L41 TDM"
+CSPL="/usr/local/sbin/venus-cspl"
+DIR="/usr/local/share/venus-audio"
+# v78 driver parameter: restore DAC_PCM1_SRC=DSP after GLOBAL_EN resets it.
+DPARAM="/sys/module/snd_soc_cs35l41/parameters/pcm_source_dsp"
+
+if [ "${OFF:-0}" = 1 ]; then
+    [ -w "$DPARAM" ] && echo 0 > "$DPARAM" 2>/dev/null
+    amixer -q -c 0 cset numid=43 0
+    amixer -q -c 0 cset numid=51 0
+    amixer -q -c 0 cset numid=17 off
+    amixer -q -c 0 cset numid=35 off
+    echo "safety: Digital=$(amixer -c 0 cget numid=1 | sed -n 's/^  : values=//p') Analog=$(amixer -c 0 cget numid=2 | sed -n 's/^  : values=//p') PCM_Source=$(amixer -c 0 cget numid=43 | sed -n 's/^  : values=//p') Route=--off"
+    exit 0
+fi
+
+[ -x "$CSPL" ] || { echo "missing $CSPL"; exit 1; }
+node_dir() {
+    for p in "$ROOT"/cs35l41.*-"$1"; do
+        [ -d "$p" ] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+N40=$(node_dir 0040) || { echo "0040 debugfs node missing (v73 module not loaded?)"; exit 1; }
+N42=$(node_dir 0042) || { echo "0042 debugfs node missing (v73 module not loaded?)"; exit 1; }
+[ -e "$N40/cspl" ] || { echo "cspl debugfs missing (v73 module not loaded?)"; exit 1; }
+
+# Enable silent preload on main (17) and RCV (35).
+amixer -q -c 0 cset numid=17 on || exit 1
+amixer -q -c 0 cset numid=35 on || exit 1
+for i in $(seq 1 20); do
+    [ "$(cat "$N40/DSP1/booted" 2>/dev/null)" = "Y" ] && \
+    [ "$(cat "$N42/DSP1/booted" 2>/dev/null)" = "Y" ] && break
+    sleep 0.5
+done
+if [ "$(cat "$N40/DSP1/booted" 2>/dev/null)" != "Y" ] || \
+   [ "$(cat "$N42/DSP1/booted" 2>/dev/null)" != "Y" ]; then
+    amixer -q -c 0 cset numid=43 0
+    amixer -q -c 0 cset numid=51 0
+    echo "DSP1 preload did not finish on both amps; keeping PCM Source=ASP" >&2
+    exit 1
+fi
+
+apply_one() {
+    local addr="$1" file="$2" nd="$3" cmd
+    cmd=$("$CSPL" --addr "$addr" read CSPL_COMMAND 2>/dev/null | tail -n 1)
+    echo "[$addr] applying $(basename "$file") (CSPL_COMMAND before=$cmd)"
+    "$CSPL" --addr "$addr" delta "$file" | sed "s/^/[$addr] /"
+    printf '[%s] booted=%s running=%s CAL_R=%s ATTN=%s\n' "$addr" \
+        "$(cat "$nd/DSP1/booted" 2>/dev/null)" \
+        "$(cat "$nd/DSP1/running" 2>/dev/null)" \
+        "$("$CSPL" --addr "$addr" read CAL_R | tail -n 1)" \
+        "$("$CSPL" --addr "$addr" read ATTENUATION | tail -n 2 | head -n 1)"
+}
+
+apply_one 0040 "$DIR/spk1_playback_delta.txt" "$N40"
+apply_one 0042 "$DIR/spk2_playback_delta.txt" "$N42"
+
+# Select DAPM PCM Source on both amps (43 = main, 51 = RCV).
+# Also tell the v78+ driver to keep the hardware DAC_PCM1_SRC mux on DSP
+# after GLOBAL_EN power-up resets it to ASP.
+if [ -w "$DPARAM" ]; then
+    echo "$ROUTE_VAL" > "$DPARAM" || echo "WARN: cannot write $DPARAM" >&2
+fi
+amixer -q -c 0 cset numid=43 "$ROUTE_VAL" || exit 1
+amixer -q -c 0 cset numid=51 "$ROUTE_VAL" || exit 1
+
+echo "safety: Digital=$(amixer -c 0 cget numid=1 | sed -n 's/^  : values=//p') Analog=$(amixer -c 0 cget numid=2 | sed -n 's/^  : values=//p') PCM_Source=$(amixer -c 0 cget numid=43 | sed -n 's/^  : values=//p') Route=$ROUTE"

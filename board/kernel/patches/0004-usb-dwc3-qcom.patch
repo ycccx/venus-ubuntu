@@ -1,0 +1,373 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] usb-dwc3-qcom
+
+usb: dwc3-qcom-legacy: venus PHY refcount / role switch fixes
+---
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -17,6 +17,10 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
++#include <linux/power_supply.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
++#include <linux/usb/gadget.h>
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+@@ -90,6 +94,16 @@
+ 	bool			pm_suspended;
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
++
++	/* Venus: follow the real VBUS of the USB-C port (see below) */
++	struct phy		*usb2_phy;
++	struct notifier_block	vbus_psy_nb;
++	struct delayed_work	vbus_poll_work;
++	struct mutex		vbus_lock;	/* serializes the fields below */
++	bool			vbus_online;
++	bool			vbus_seen;
++	bool			vbus_phy_down;	/* we hold the USB2 PHY down */
++	int			vbus_stuck;		/* polls spent in the DEFAULT state */
+ };
+ 
+ static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
+@@ -155,6 +169,275 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++
++/* ------------------------------------------------------------------ *
++ * Venus: follow the real VBUS of the USB-C port.
++ *
++ * The device tree has no extcon for this glue, so the VBUS override enabled in
++ * probe would fake "VBUS present" forever: a pulled cable was never noticed by
++ * the controller and the next plug stayed at "not attached"/"default" until
++ * something re-initialised the whole controller (the venus-usb-guard script
++ * did that after 15 s).  The chip's own Type-C port reports the real VBUS
++ * through the "qcom-battmgr-usb" power supply, so follow that instead:
++ * on VBUS loss drop the override and power the USB2 PHY down, on VBUS return
++ * re-initialise the PHY and re-assert the override.
++ * ------------------------------------------------------------------ */
++#define VBUS_POLL_MS	500
++#define VBUS_STUCK_POLLS	10	/* 5 s of "default" before we re-enumerate */
++
++static int dwc3_qcom_read_vbus(void)
++{
++	union power_supply_propval val = { 0, };
++	struct power_supply *psy;
++	int ret;
++
++	psy = power_supply_get_by_name("qcom-battmgr-usb");
++	if (!psy)
++		return -ENODEV;
++	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
++	power_supply_put(psy);
++	if (ret)
++		return ret;
++
++	return val.intval > 0;
++}
++
++/* The PHY instance is the one the DWC3 core already holds. */
++static struct phy *dwc3_qcom_usb2_phy(struct dwc3_qcom *qcom)
++{
++	struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
++
++	if (!dwc)
++		return NULL;
++	if (IS_ERR(dwc->usb2_generic_phy[0]))
++		return NULL;
++
++	return dwc->usb2_generic_phy[0];
++}
++
++/* mirror of dwc3_phy_exit() / dwc3_phy_init() in the DWC3 core */
++static void dwc3_qcom_usb2_phy_down(struct dwc3_qcom *qcom)
++{
++	struct phy *phy = qcom->usb2_phy;
++
++	if (!phy)
++		return;
++	if (phy->power_count)
++		phy_power_off(phy);
++	if (phy->init_count)
++		phy_exit(phy);
++	qcom->vbus_phy_down = true;
++}
++
++static void dwc3_qcom_usb2_phy_up(struct dwc3_qcom *qcom)
++{
++	struct phy *phy = qcom->usb2_phy;
++
++	if (!phy)
++		return;
++	/*
++	 * phy_init()/phy_power_on() only run the driver callbacks on the
++	 * 0<->1 transitions, and the DWC3 core keeps its own references
++	 * (init_count = power_count = 1).  Drop both to 0 first (power
++	 * before init, so phy_init() does not warn), then bring it up once:
++	 * the PHY really goes through reset and power-up and the counts end
++	 * where the core expects them - same as module v3's phy_force_up().
++	 */
++	while (phy->power_count > 0)
++		phy_power_off(phy);
++	while (phy->init_count > 0)
++		phy_exit(phy);
++	phy_init(phy);
++	phy_power_on(phy);
++	qcom->vbus_phy_down = false;
++}
++
++/* vbus_lock held */
++static void dwc3_qcom_vbus_apply(struct dwc3_qcom *qcom, bool online)
++{
++	if (online) {
++		if (qcom->vbus_phy_down) {
++			dwc3_qcom_usb2_phy_up(qcom);
++		} else {
++			/*
++			 * The controller did not see the cable leave (we may have
++			 * missed the edge), so re-initialise the PHY now.
++			 */
++			dwc3_qcom_usb2_phy_down(qcom);
++			dwc3_qcom_usb2_phy_up(qcom);
++		}
++		dwc3_qcom_vbus_override_enable(qcom, true);
++	} else {
++		/*
++		 * v43: keep the USB2 PHY initialised and powered while the
++		 * cable is out.  The core's suspend path owns the PHY and
++		 * expects its reference counts to match; yanking it from here
++		 * left the core unable to soft-disconnect/soft-connect during
++		 * system suspend.  Re-plug still forces a real phy_down +
++		 * phy_up cycle above, so re-enumeration keeps working.
++		 */
++		dwc3_qcom_vbus_override_enable(qcom, false);
++	}
++}
++
++/* the gadget is connected to our UDC but the host never finished the setup */
++static void dwc3_qcom_reenumerate(struct dwc3_qcom *qcom)
++{
++	struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
++	struct usb_gadget *gadget;
++
++	if (!dwc || !dwc->gadget)
++		return;
++
++	gadget = dwc->gadget;
++	dev_info(qcom->dev, "VBUS: gadget stuck in state %d, re-enumerating\n",
++		gadget->state);
++	usb_gadget_disconnect(gadget);
++	msleep(200);
++	usb_gadget_connect(gadget);
++}
++
++static void dwc3_qcom_vbus_poll(struct work_struct *w)
++{
++	struct dwc3_qcom *qcom = container_of(to_delayed_work(w),
++					      struct dwc3_qcom, vbus_poll_work);
++	struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
++	int online;
++
++	/*
++	 * v43: if the glue is already system-suspended (for example a
++	 * power-supply notifier queued us just before freeze), do not touch
++	 * the PHY; retry later instead of stopping the poll forever.
++	 */
++	if (qcom->pm_suspended) {
++		queue_delayed_work(system_freezable_wq, &qcom->vbus_poll_work,
++				   msecs_to_jiffies(VBUS_POLL_MS));
++		return;
++	}
++
++	/*
++	 * v42: the DWC3 core probes asynchronously; at glue-probe time the
++	 * PHY lookup fails and the follow logic used to be disabled forever
++	 * ("no USB2 PHY, disabled").  Retry here every poll until the core
++	 * is up, then apply the initial state once (this replaces the old
++	 * init-time "vbus_seen" block).
++	 */
++	if (!qcom->usb2_phy) {
++		qcom->usb2_phy = dwc3_qcom_usb2_phy(qcom);
++		if (!qcom->usb2_phy) {
++			queue_delayed_work(system_freezable_wq, &qcom->vbus_poll_work,
++					      msecs_to_jiffies(VBUS_POLL_MS));
++			return;
++		}
++		dev_info(qcom->dev, "VBUS follow: USB2 PHY ready (retry), started (phy=%px)\n",
++			 qcom->usb2_phy);
++	}
++
++	online = dwc3_qcom_read_vbus();
++	if (online >= 0) {
++		mutex_lock(&qcom->vbus_lock);
++		if (!qcom->vbus_seen) {
++			qcom->vbus_seen = true;
++			qcom->vbus_online = online;
++			dev_info(qcom->dev, "VBUS follow: initial state %s\n",
++				online ? "connected" : "disconnected");
++			if (!online) {
++				/*
++				 * v43: only drop the VBUS override.  Do NOT power
++				 * the USB2 PHY down here: the DWC3 core still
++				 * owns its init/power references, and leaving the
++				 * PHY down made the next system suspend fail in
++				 * soft_connect() ("failed to enable ep0out" ->
++				 * -EAGAIN), aborting suspend and waking the panel.
++				 */
++				dwc3_qcom_vbus_override_enable(qcom, false);
++			} else {
++				/*
++				 * Booted (or core-probed) with the cable
++				 * already in: the glue probe enabled the
++				 * override before the core had a gadget
++				 * attached; force one real PHY cycle so the
++				 * first enumeration behaves like a replug.
++				 */
++				dwc3_qcom_usb2_phy_down(qcom);
++				dwc3_qcom_usb2_phy_up(qcom);
++				dwc3_qcom_vbus_override_enable(qcom, true);
++			}
++		} else if (online != qcom->vbus_online) {
++			qcom->vbus_online = online;
++			qcom->vbus_stuck = 0;
++			dev_info(qcom->dev, "VBUS %s\n",
++				online ? "connected" : "disconnected");
++			dwc3_qcom_vbus_apply(qcom, online);
++		} else if (online && dwc && dwc->gadget &&
++			   dwc->gadget->state == USB_STATE_DEFAULT) {
++			/*
++			 * VBUS is there but the host left us at DEFAULT: the
++			 * session was not started cleanly.  Give it a moment,
++			 * then ask the host to enumerate us again.
++			 */
++			if (++qcom->vbus_stuck >= VBUS_STUCK_POLLS) {
++				qcom->vbus_stuck = 0;
++				dwc3_qcom_reenumerate(qcom);
++			}
++		} else {
++			qcom->vbus_stuck = 0;
++		}
++		mutex_unlock(&qcom->vbus_lock);
++	}
++
++	queue_delayed_work(system_freezable_wq, &qcom->vbus_poll_work, msecs_to_jiffies(VBUS_POLL_MS));
++}
++
++static int dwc3_qcom_vbus_psy_notifier(struct notifier_block *nb,
++				       unsigned long event, void *data)
++{
++	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, vbus_psy_nb);
++	struct power_supply *psy = data;
++
++	if (psy && psy->desc && psy->desc->name &&
++	    !strcmp(psy->desc->name, "qcom-battmgr-usb"))
++		mod_delayed_work(system_freezable_wq, &qcom->vbus_poll_work, 0);
++
++	return NOTIFY_DONE;
++}
++
++static void dwc3_qcom_vbus_follow_init(struct dwc3_qcom *qcom)
++{
++	qcom->usb2_phy = dwc3_qcom_usb2_phy(qcom);
++	if (!qcom->usb2_phy)
++		/*
++		 * v42: the DWC3 core probes asynchronously - do NOT disable
++		 * the follow logic here.  The poll work retries the lookup
++		 * every VBUS_POLL_MS until the core is up.
++		 */
++		dev_info(qcom->dev,
++			 "VBUS follow: USB2 PHY not ready yet, will retry in the poll work\n");
++
++	mutex_init(&qcom->vbus_lock);
++	INIT_DELAYED_WORK(&qcom->vbus_poll_work, dwc3_qcom_vbus_poll);
++	qcom->vbus_online = true;	/* matches the override enabled in probe */
++	qcom->vbus_psy_nb.notifier_call = dwc3_qcom_vbus_psy_notifier;
++	if (power_supply_reg_notifier(&qcom->vbus_psy_nb))
++		dev_err(qcom->dev, "VBUS follow: notifier registration failed\n");
++	queue_delayed_work(system_freezable_wq, &qcom->vbus_poll_work, 0);
++	dev_info(qcom->dev, "VBUS follow: started (phy=%px)\n", qcom->usb2_phy);
++}
++
++static void dwc3_qcom_vbus_follow_exit(struct dwc3_qcom *qcom)
++{
++	if (!qcom->usb2_phy)
++		return;
++
++	power_supply_unreg_notifier(&qcom->vbus_psy_nb);
++	cancel_delayed_work_sync(&qcom->vbus_poll_work);
++	mutex_lock(&qcom->vbus_lock);
++	if (qcom->vbus_phy_down)
++		dwc3_qcom_usb2_phy_up(qcom);
++	mutex_unlock(&qcom->vbus_lock);
++	qcom->usb2_phy = NULL;
++}
++
+ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
+ {
+ 	struct device		*dev = qcom->dev;
+@@ -814,6 +1097,10 @@
+ 	if (ret)
+ 		goto interconnect_exit;
+ 
++	/* Venus: no extcon in the device tree - follow the real VBUS */
++	if (!qcom->edev)
++		dwc3_qcom_vbus_follow_init(qcom);
++
+ 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
+ 	device_init_wakeup(&pdev->dev, wakeup_source);
+ 	device_init_wakeup(&qcom->dwc3->dev, wakeup_source);
+@@ -847,6 +1134,7 @@
+ 	struct device *dev = &pdev->dev;
+ 	int i;
+ 
++	dwc3_qcom_vbus_follow_exit(qcom);
+ 	of_platform_depopulate(&pdev->dev);
+ 	platform_device_put(qcom->dwc3);
+ 
+@@ -869,11 +1157,23 @@
+ 	bool wakeup = device_may_wakeup(dev);
+ 	int ret;
+ 
++	/*
++	 * v43: stop the 500 ms VBUS polling before the controller is
++	 * suspended.  The work item also lives on system_freezable_wq so
++	 * the freezer stops it before any device's ->suspend runs; this
++	 * explicit cancel is the final guarantee that no poll can touch
++	 * the PHY or clocks while the glue is suspended.
++	 */
++	qcom->pm_suspended = true;
++	cancel_delayed_work_sync(&qcom->vbus_poll_work);
++
+ 	ret = dwc3_qcom_suspend(qcom, wakeup);
+-	if (ret)
++	if (ret) {
++		qcom->pm_suspended = false;
++		queue_delayed_work(system_freezable_wq, &qcom->vbus_poll_work,
++				   msecs_to_jiffies(VBUS_POLL_MS));
+ 		return ret;
+-
+-	qcom->pm_suspended = true;
++	}
+ 
+ 	return 0;
+ }
+@@ -889,6 +1189,15 @@
+ 		return ret;
+ 
+ 	qcom->pm_suspended = false;
++	/*
++	 * Resume the poll after one interval: the glue (parent) resumes
++	 * before the DWC3 core (child), and the poll must not call into
++	 * the PHY until the core has resumed.  If VBUS changed during
++	 * sleep, the following poll sees the edge and replays the normal
++	 * plug/unplug handling.
++	 */
++	queue_delayed_work(system_freezable_wq, &qcom->vbus_poll_work,
++			   msecs_to_jiffies(VBUS_POLL_MS));
+ 
+ 	return 0;
+ }

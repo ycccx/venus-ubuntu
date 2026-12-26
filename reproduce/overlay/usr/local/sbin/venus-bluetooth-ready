@@ -1,0 +1,28 @@
+#!/bin/sh
+# venus-bluetooth-ready: make the Qualcomm WCN6855 controller connectable,
+# bondable and pairable after bluetoothd has claimed org.bluez.
+#
+# Notes:
+#  - btmgmt's interactive shell waits on stdin via epoll; when stdin is
+#    /dev/null or a systemd journal socket, epoll never wakes and btmgmt hangs
+#    forever.  Feeding it an empty pipe makes stdin report EOF immediately.
+#  - every call is still bounded by timeout so a controller error cannot wedge
+#    startup.
+set -u
+bt() {
+    printf '' | timeout 2 btmgmt -i hci0 "$@" 2>&1 || true
+}
+for _ in $(seq 1 20); do
+    info=$(bt info)
+    case "$info" in
+        *"current settings:"*"powered"*"connectable"*"bondable"*) break ;;
+        *"current settings:"*"powered"*)
+            bt connectable on >/dev/null
+            bt bondable on >/dev/null
+            ;;
+    esac
+    timeout 2 busctl set-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Pairable b true >/dev/null 2>&1 || true
+    sleep 0.5
+done
+timeout 2 busctl set-property org.bluez /org/bluez/hci0 org.bluez.Adapter1 Pairable b true >/dev/null 2>&1 || true
+exit 0

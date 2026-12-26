@@ -1,0 +1,63 @@
+#!/bin/bash
+# venus-disk-guard - make the phone's other disks and Android's partitions read-only.
+#
+# The Linux root filesystem lives in the middle of Android's disk (single-system install: sda34;
+# dual-system install: sda35, GPT name "linux").  A mistake in the desktop (formatting a partition,
+# writing to the wrong one) would destroy Android.  At every boot this sets the kernel's read-only
+# flag on
+#   * the whole disks sdb..sdf (their partitions become read-only together with them), and
+#   * every partition of the disk that carries / , except the root partition itself.
+# /dev/sda (the whole disk) is left alone, otherwise the root would go read-only too.
+#
+# The root partition is detected at runtime, so the same script works for both layouts:
+#   single-system  root=/dev/sda34 -> sda1..sda33 become read-only
+#   dual-system    root=/dev/sda35 -> sda1..sda34 become read-only (incl. Android userdata)
+#
+# What this does NOT do, honestly: the flag is lost on every reboot (hence this service), and root
+# can undo it with `blockdev --setrw`.  It protects against accidents through a partition node, not
+# against a deliberate write by root, and not against writing /dev/sda by offset - that can only be
+# closed in phase two, when the root filesystem no longer shares a disk with Android.
+set -u
+log() { echo "venus-disk-guard: $*"; logger -t venus-disk-guard -- "$*" 2>/dev/null || true; }
+
+ROOTSRC=$(findmnt -n -o SOURCE / 2>/dev/null)
+[ -n "${ROOTSRC:-}" ] || { log "cannot determine the root device (findmnt failed)"; exit 1; }
+ROOTSRC=$(readlink -f "$ROOTSRC")
+case "$ROOTSRC" in
+    /dev/*) ;;
+    *) log "root is not a block device ($ROOTSRC), nothing to protect"; exit 1 ;;
+esac
+
+ROOTDISK=$(lsblk -no PKNAME "$ROOTSRC" 2>/dev/null | head -n1)
+DEVS=""
+if [ -n "${ROOTDISK:-}" ]; then
+    for p in /sys/class/block/"$ROOTDISK"/"$ROOTDISK"*; do
+        n=$(basename "$p")
+        [ -b "/dev/$n" ] || continue
+        [ "/dev/$n" = "$ROOTSRC" ] && continue
+        DEVS="$DEVS /dev/$n"
+    done
+else
+    log "root $ROOTSRC is not on a partitioned disk, skipping per-partition protection"
+fi
+DEVS="$DEVS /dev/sdb /dev/sdc /dev/sdd /dev/sde /dev/sdf"
+
+set_n=0; bad=0; missing=0
+for d in $DEVS; do
+    if [ ! -b "$d" ]; then missing=$((missing + 1)); continue; fi
+    if blockdev --setro "$d" 2>/dev/null; then
+        set_n=$((set_n + 1))
+    else
+        bad=$((bad + 1)); log "could not set $d read-only"
+    fi
+done
+
+# read the flags back, so the log says what the kernel actually holds
+ro=0
+for d in $DEVS; do
+    [ -b "$d" ] || continue
+    [ "$(blockdev --getro "$d" 2>/dev/null)" = 1 ] && ro=$((ro + 1))
+done
+
+log "read-only set on $set_n device(s), read back on $ro; $bad failed; $missing not present; $ROOTSRC (the root) was left alone"
+[ "$bad" -eq 0 ] || exit 1

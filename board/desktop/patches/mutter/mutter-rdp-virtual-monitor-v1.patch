@@ -1,0 +1,135 @@
+From: Venus port work
+Subject: [PATCH] screen-cast: survive a virtual monitor that is not part of the applied configuration
+
+A virtual monitor only gets its CRTC configuration from the monitor configuration
+that the monitor manager applies right after the virtual monitor was created.
+That automatic configuration may reuse the previous one and leave the new
+virtual monitor out.  This happens on the Xiaomi 11 (venus) when the panel is
+rotated while an RDP client connects: "Applied current based monitor
+configuration" is followed a few milliseconds later by PipeWire re-negotiating
+the stream format, and both the size query and the mode update dereferenced the
+missing CRTC configuration.  gnome-shell died with SIGSEGV and the whole
+desktop session went back to the greeter.
+
+ * meta_virtual_monitor_get_crtc_mode() returns NULL instead of dereferencing
+   the missing configuration.  Its two users in the virtual stream source
+   treat "no configuration yet" as "nothing to do now"; the stream is
+   re-negotiated on every monitors-changed anyway.
+ * Right after a virtual monitor was created, check that it is part of the
+   applied configuration; if it was left out, fall back to a linear
+   configuration, the same fallback the monitor manager uses when no
+   previous configuration fits.
+
+Portrait connects never hit this (the monitor manager applied a linear
+configuration there), so the patched path only runs in the landscape case.
+--- a/src/backends/meta-virtual-monitor.c
+@@ -154,6 +154,13 @@
+   const MetaCrtcConfig *crtc_config;
+ 
+   crtc_config = meta_crtc_get_config (priv->crtc);
++
++  /* NULL while the virtual monitor is not part of the applied monitor
++   * configuration, e.g. when the configuration that was applied right after
++   * the virtual monitor was created does not include it. */
++  if (!crtc_config)
++    return NULL;
++
+   return crtc_config->mode;
+ }
+ 
+--- a/src/backends/meta-screen-cast-virtual-stream-src.c
+@@ -31,6 +31,8 @@
+ #include "backends/meta-cursor-tracker-private.h"
+ #include "backends/meta-eis-viewport.h"
+ #include "backends/meta-logical-monitor-private.h"
++#include "backends/meta-monitor-config-manager.h"
++#include "backends/meta-monitor-manager-private.h"
+ #include "backends/meta-monitor-private.h"
+ #include "backends/meta-output.h"
+ #include "backends/meta-screen-cast-session.h"
+@@ -119,6 +121,9 @@
+     return FALSE;
+ 
+   crtc_mode = meta_virtual_monitor_get_crtc_mode (virtual_src->virtual_monitor);
++  if (!crtc_mode)
++    return FALSE;
++
+   crtc_mode_info = meta_crtc_mode_get_info (crtc_mode);
+ 
+   *width = crtc_mode_info->width;
+@@ -729,6 +734,44 @@
+ }
+ 
+ static void
++ensure_virtual_monitor_is_configured (MetaScreenCastVirtualStreamSrc *virtual_src)
++{
++  MetaScreenCastStreamSrc *src = META_SCREEN_CAST_STREAM_SRC (virtual_src);
++  MetaBackend *backend = backend_from_src (src);
++  MetaMonitorManager *monitor_manager =
++    meta_backend_get_monitor_manager (backend);
++  g_autoptr (MetaMonitorsConfig) config = NULL;
++  g_autoptr (GError) error = NULL;
++
++  if (meta_virtual_monitor_get_crtc_mode (virtual_src->virtual_monitor))
++    return;
++
++  /*
++   * The monitor configuration the monitor manager applied when the virtual
++   * monitor appeared does not include it: it has no CRTC configuration and
++   * would stay dark.  Fall back to a linear configuration, the same fallback
++   * the monitor manager uses when no previous configuration fits.
++   */
++  config = meta_monitor_config_manager_create_linear (
++    meta_monitor_manager_get_config_manager (monitor_manager));
++  if (!config)
++    return;
++
++  if (!meta_monitor_manager_apply_monitors_config (monitor_manager,
++                                                   config,
++                                                   META_MONITORS_CONFIG_METHOD_TEMPORARY,
++                                                   &error))
++    {
++      g_warning ("Failed to activate virtual monitor: %s", error->message);
++      return;
++    }
++
++  meta_topic (META_DEBUG_BACKEND,
++              "Virtual monitor was left out of the applied monitor "
++              "configuration, applied a linear one");
++}
++
++static void
+ ensure_virtual_monitor (MetaScreenCastVirtualStreamSrc *virtual_src,
+                         struct spa_video_info_raw      *video_format)
+ {
+@@ -745,7 +788,13 @@
+       MetaCrtcMode *crtc_mode =
+         meta_virtual_monitor_get_crtc_mode (virtual_monitor);
+       g_autolist (MetaVirtualModeInfo) mode_infos = NULL;
+-      const MetaCrtcModeInfo *mode_info = meta_crtc_mode_get_info (crtc_mode);
++      const MetaCrtcModeInfo *mode_info;
++
++      /* Not part of the applied monitor configuration (yet): nothing to update. */
++      if (!crtc_mode)
++        return;
++
++      mode_info = meta_crtc_mode_get_info (crtc_mode);
+ 
+       if (mode_info->width == video_format->size.width &&
+           mode_info->height == video_format->size.height &&
+@@ -771,6 +820,7 @@
+   virtual_src->virtual_monitor = virtual_monitor;
+ 
+   meta_monitor_manager_reload (monitor_manager);
++  ensure_virtual_monitor_is_configured (virtual_src);
+ }
+ 
+ static void
+@@ -888,6 +938,7 @@
+ 
+       virtual_src->virtual_monitor = virtual_monitor;
+       meta_monitor_manager_reload (monitor_manager);
++      ensure_virtual_monitor_is_configured (virtual_src);
+     }
+ 
+   virtual_src->monitors_changed_handler_id =

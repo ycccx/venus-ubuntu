@@ -1,0 +1,13 @@
+[Unit]
+Description=Make the phone's other disks and Android's partitions read-only (venus-disk-guard)
+Documentation=file:/usr/local/sbin/venus-disk-guard
+After=local-fs.target systemd-udevd.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/venus-disk-guard
+
+[Install]
+WantedBy=multi-user.target

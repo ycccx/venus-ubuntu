@@ -1,0 +1,693 @@
+From: venus-linux port <noreply@example.invalid>
+Subject: [PATCH] suspend-reboot-irq
+
+PM: suspend/reboot/irq fixes needed on venus
+---
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -10,6 +10,7 @@
+ #define pr_fmt(fmt) "PM: " fmt
+ 
+ #include <linux/string.h>
++#include <linux/venus_pm_trace.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
+ #include <linux/init.h>
+@@ -103,23 +104,29 @@
+ 	 * would get lost.
+ 	 */
+ 	raw_spin_lock_irq(&s2idle_lock);
+-	if (pm_wakeup_pending())
++	if (pm_wakeup_pending()) {
++		venus_pm_trace("s2idle_enter: pending before enter, abort");
+ 		goto out;
++	}
+ 
+ 	s2idle_state = S2IDLE_STATE_ENTER;
+ 	raw_spin_unlock_irq(&s2idle_lock);
+ 
++	venus_pm_trace("s2idle_enter: state=ENTER, push idle cpus");
+ 	/* Push all the CPUs into the idle loop. */
+ 	wake_up_all_idle_cpus();
++	venus_pm_trace("s2idle_enter: wait swait");
+ 	/* Make the current CPU wait so it can enter the idle loop too. */
+ 	swait_event_exclusive(s2idle_wait_head,
+ 		    s2idle_state == S2IDLE_STATE_WAKE);
++	venus_pm_trace("s2idle_enter: woke from swait");
+ 
+ 	/*
+ 	 * Kick all CPUs to ensure that they resume their timers and restore
+ 	 * consistent system state.
+ 	 */
+ 	wake_up_all_idle_cpus();
++	venus_pm_trace("s2idle_enter: kicked idle cpus, return");
+ 
+ 	raw_spin_lock_irq(&s2idle_lock);
+ 
+@@ -143,19 +150,23 @@
+ 	 * Wakeups during the noirq suspend of devices may be spurious, so try
+ 	 * to avoid them upfront.
+ 	 */
++	venus_pm_trace("s2idle_loop: begin");
+ 	for (;;) {
+ 		if (s2idle_ops && s2idle_ops->wake) {
+ 			if (s2idle_ops->wake())
+ 				break;
+ 		} else if (pm_wakeup_pending()) {
++			venus_pm_trace("s2idle_loop: pending, break");
+ 			break;
+ 		}
+ 
+ 		if (s2idle_ops && s2idle_ops->check)
+ 			s2idle_ops->check();
+ 
++		venus_pm_trace("s2idle_loop: call s2idle_enter");
+ 		s2idle_enter();
+ 	}
++	venus_pm_trace("s2idle_loop: exit");
+ 
+ 	pm_pr_dbg("resume from suspend-to-idle\n");
+ }
+@@ -168,6 +179,9 @@
+ 	if (s2idle_state > S2IDLE_STATE_NONE) {
+ 		s2idle_state = S2IDLE_STATE_WAKE;
+ 		swake_up_one(&s2idle_wait_head);
++		raw_spin_unlock_irqrestore(&s2idle_lock, flags);
++		venus_pm_trace("s2idle_wake: waiter woken");
++		return;
+ 	}
+ 	raw_spin_unlock_irqrestore(&s2idle_lock, flags);
+ }
+@@ -420,33 +434,42 @@
+ {
+ 	int error;
+ 
++	venus_pm_trace("suspend_enter: begin state=%d", state);
+ 	error = platform_suspend_prepare(state);
+ 	if (error)
+ 		goto Platform_finish;
+ 
+ 	error = dpm_suspend_late(PMSG_SUSPEND);
++	venus_pm_trace("suspend_enter: dpm_suspend_late err=%d", error);
+ 	if (error) {
+ 		pr_err("late suspend of devices failed\n");
+ 		goto Platform_finish;
+ 	}
+ 	error = platform_suspend_prepare_late(state);
++	venus_pm_trace("suspend_enter: platform_prepare_late err=%d", error);
+ 	if (error)
+ 		goto Devices_early_resume;
+ 
+ 	error = dpm_suspend_noirq(PMSG_SUSPEND);
++	venus_pm_trace("suspend_enter: dpm_suspend_noirq err=%d", error);
+ 	if (error) {
+ 		pr_err("noirq suspend of devices failed\n");
+ 		goto Platform_early_resume;
+ 	}
+ 	error = platform_suspend_prepare_noirq(state);
++	venus_pm_trace("suspend_enter: platform_prepare_noirq err=%d", error);
+ 	if (error)
+ 		goto Platform_wake;
+ 
+-	if (suspend_test(TEST_PLATFORM))
++	if (suspend_test(TEST_PLATFORM)) {
++		venus_pm_trace("suspend_enter: TEST_PLATFORM skip s2idle");
+ 		goto Platform_wake;
++	}
+ 
+ 	if (state == PM_SUSPEND_TO_IDLE) {
++		venus_pm_trace("suspend_enter: call s2idle_loop");
+ 		s2idle_loop();
++		venus_pm_trace("suspend_enter: s2idle_loop returned");
+ 		goto Platform_wake;
+ 	}
+ 
+@@ -483,17 +506,25 @@
+ 	pm_sleep_enable_secondary_cpus();
+ 
+  Platform_wake:
++	venus_pm_trace("suspend_enter: Platform_wake resume_noirq begin");
+ 	platform_resume_noirq(state);
++	venus_pm_trace("suspend_enter: dpm_resume_noirq begin");
+ 	dpm_resume_noirq(PMSG_RESUME);
++	venus_pm_trace("suspend_enter: dpm_resume_noirq done");
+ 
+  Platform_early_resume:
++	venus_pm_trace("suspend_enter: Platform_early_resume");
+ 	platform_resume_early(state);
+ 
+  Devices_early_resume:
++	venus_pm_trace("suspend_enter: dpm_resume_early begin");
+ 	dpm_resume_early(PMSG_RESUME);
++	venus_pm_trace("suspend_enter: dpm_resume_early done");
+ 
+  Platform_finish:
++	venus_pm_trace("suspend_enter: Platform_finish");
+ 	platform_resume_finish(state);
++	venus_pm_trace("suspend_enter: exit err=%d", error);
+ 	return error;
+ }
+ 
+@@ -514,6 +545,7 @@
+ 	if (state == PM_SUSPEND_TO_IDLE)
+ 		pm_set_suspend_no_platform();
+ 
++	venus_pm_trace("suspend_devices_and_enter: begin state=%d", state);
+ 	error = platform_suspend_begin(state);
+ 	if (error)
+ 		goto Close;
+@@ -534,8 +566,10 @@
+ 	} while (!error && !wakeup && platform_suspend_again(state));
+ 
+  Resume_devices:
++	venus_pm_trace("suspend_devices_and_enter: Resume_devices begin");
+ 	suspend_test_start();
+ 	dpm_resume_end(PMSG_RESUME);
++	venus_pm_trace("suspend_devices_and_enter: dpm_resume_end done");
+ 	suspend_test_finish("resume devices");
+ 	trace_suspend_resume(TPS("console_resume_all"), state, true);
+ 	console_resume_all();
+@@ -614,8 +648,10 @@
+ 		goto Finish;
+ 
+ 	trace_suspend_resume(TPS("suspend_enter"), state, false);
++	venus_pm_trace("enter_state: prepared, calling suspend_devices_and_enter");
+ 	pm_pr_dbg("Suspending system (%s)\n", mem_sleep_labels[state]);
+ 	error = suspend_devices_and_enter(state);
++	venus_pm_trace("enter_state: suspend_devices_and_enter returned err=%d", error);
+ 
+  Finish:
+ 	events_check_enabled = false;
+@@ -641,7 +677,9 @@
+ 		return -EINVAL;
+ 
+ 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
++	venus_pm_trace("pm_suspend: entry state=%d", state);
+ 	error = enter_state(state);
++	venus_pm_trace("pm_suspend: exit err=%d", error);
+ 	dpm_save_errno(error);
+ 	pr_info("suspend exit\n");
+ 	return error;
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -18,6 +18,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/syscore_ops.h>
+ #include <linux/uaccess.h>
++#include <linux/venus_pm_trace.h>
+ 
+ /*
+  * this indicates whether you can reboot with ctrl-alt-del: the default is yes
+@@ -644,8 +645,10 @@
+ 
+ static int legacy_pm_power_off(struct sys_off_data *data)
+ {
++	venus_pm_trace("legacy_pm_power_off: calling pm_power_off");
+ 	if (pm_power_off)
+ 		pm_power_off();
++	venus_pm_trace("legacy_pm_power_off: returned");
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -674,14 +677,20 @@
+ 	 * TODO: Remove legacy handlers once all legacy PM users will be
+ 	 *       switched to the sys-off based APIs.
+ 	 */
++	venus_pm_trace("dkpo: enter pm_power_off=%d", pm_power_off != NULL);
+ 	if (pm_power_off)
+ 		sys_off = register_sys_off_handler(SYS_OFF_MODE_POWER_OFF,
+ 						   SYS_OFF_PRIO_DEFAULT,
+ 						   legacy_pm_power_off, NULL);
++	venus_pm_trace("dkpo: legacy handler registered sys_off=%d", sys_off != NULL);
+ 
++	venus_pm_trace("do_kernel_power_off: enter pm_power_off=%d",
++		       pm_power_off != NULL);
+ 	atomic_notifier_call_chain(&power_off_handler_list, 0, NULL);
++	venus_pm_trace("do_kernel_power_off: handlers done");
+ 
+ 	unregister_sys_off_handler(sys_off);
++	venus_pm_trace("dkpo: done");
+ }
+ 
+ /**
+@@ -704,14 +713,22 @@
+  */
+ void kernel_power_off(void)
+ {
++	venus_pm_trace("kpo: enter");
+ 	kernel_shutdown_prepare(SYSTEM_POWER_OFF);
++	venus_pm_trace("kpo: shutdown_prepare done");
+ 	do_kernel_power_off_prepare();
++	venus_pm_trace("kpo: power_off_prepare done");
+ 	migrate_to_reboot_cpu();
++	venus_pm_trace("kpo: migrate_to_reboot_cpu done");
+ 	syscore_shutdown();
++	venus_pm_trace("kpo: syscore_shutdown done");
+ 	pr_emerg("Power down\n");
+ 	pr_flush(1000, true);
++	venus_pm_trace("kpo: pr_flush done");
+ 	kmsg_dump(KMSG_DUMP_SHUTDOWN);
++	venus_pm_trace("kpo: kmsg_dump done");
+ 	machine_power_off();
++	venus_pm_trace("kpo: machine_power_off returned");
+ }
+ EXPORT_SYMBOL_GPL(kernel_power_off);
+ 
+--- a/kernel/irq/pm.c
++++ b/kernel/irq/pm.c
+@@ -6,7 +6,9 @@
+  */
+ 
+ #include <linux/irq.h>
++#include <linux/venus_pm_trace.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
+ #include <linux/interrupt.h>
+ #include <linux/suspend.h>
+ #include <linux/syscore_ops.h>
+@@ -15,6 +17,7 @@
+ 
+ void irq_pm_handle_wakeup(struct irq_desc *desc)
+ {
++	venus_pm_trace("irq_pm_handle_wakeup irq=%d", irq_desc_get_irq(desc));
+ 	irqd_clear(&desc->irq_data, IRQD_WAKEUP_ARMED);
+ 	desc->istate |= IRQS_SUSPENDED | IRQS_PENDING;
+ 	desc->depth++;
+@@ -173,22 +176,56 @@
+ 	__enable_irq(desc);
+ }
+ 
++/*
++ * Venus diagnostics (temporary): the phone resets on the way out of s2idle
++ * while the suspended device interrupts are being re-enabled.  Record every
++ * line that is about to be resumed so that the last surviving record names
++ * the culprit, and leave two knobs to test a suspect without a rebuild:
++ *   venus_irq_skip_resume=<n>   leave IRQ n suspended (no resume_irq at all)
++ *   venus_irq_resume_limit=<n>  resume only IRQs below n
++ * Both live in /sys/module/kernel/parameters/.
++ */
++static int venus_irq_skip_resume = -1;
++static int venus_irq_resume_limit = -1;
++core_param(venus_irq_skip_resume, venus_irq_skip_resume, int, 0644);
++core_param(venus_irq_resume_limit, venus_irq_resume_limit, int, 0644);
++
+ static void resume_irqs(bool want_early)
+ {
+ 	struct irq_desc *desc;
+ 	int irq;
++	int resumed = 0;
+ 
+ 	for_each_irq_desc(irq, desc) {
+-		bool is_early = desc->action &&	desc->action->flags & IRQF_EARLY_RESUME;
++		bool is_early = desc->action && desc->action->flags & IRQF_EARLY_RESUME;
++		bool trace;
+ 
+ 		if (!is_early && want_early)
+ 			continue;
+ 		if (irq_settings_is_nested_thread(desc))
+ 			continue;
+ 
++		trace = (desc->istate & IRQS_SUSPENDED) || desc->force_resume_depth ||
++			irqd_is_enabled_on_suspend(&desc->irq_data);
++		if (irq == venus_irq_skip_resume ||
++		    (venus_irq_resume_limit >= 0 && irq >= venus_irq_resume_limit)) {
++			if (trace)
++				venus_pm_trace("irqR %d %s skipped", irq,
++					       desc->action ? desc->action->name : "-");
++			continue;
++		}
++		if (trace)
++			venus_pm_trace("irqR %d %s pre", irq,
++				       desc->action ? desc->action->name : "-");
+ 		guard(raw_spinlock_irqsave)(&desc->lock);
+ 		resume_irq(desc);
++		if (trace) {
++			resumed++;
++			venus_pm_trace("irqR %d %s post", irq,
++				       desc->action ? desc->action->name : "-");
++		}
+ 	}
++	venus_pm_trace("irqR resume_irqs done resumed=%d", resumed);
+ }
+ 
+ /**
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -19,6 +19,7 @@
+ #define dev_fmt pr_fmt
+ 
+ #include <linux/device.h>
++#include <linux/venus_pm_trace.h>
+ #include <linux/export.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
+@@ -741,6 +742,11 @@
+ 	struct device_link *link;
+ 	int idx;
+ 
++	/* VENUS_V29_SUBORDINATE_SKIP: with pm_async=0 no device is async,
++	 * so do not walk children/consumers and take dpm_list_mtx here. */
++	if (!READ_ONCE(pm_async_enabled))
++		return;
++
+ 	dpm_async_resume_children(dev, func);
+ 
+ 	idx = device_links_read_lock();
+@@ -789,6 +795,7 @@
+ 	bool skip_resume;
+ 	int error = 0;
+ 
++	venus_pm_trace("noirq R %s", dev_name(dev));
+ 	TRACE_DEVICE(dev);
+ 	TRACE_RESUME(0);
+ 
+@@ -860,6 +867,7 @@
+ 	dev->power.is_noirq_suspended = false;
+ 
+ Out:
++	venus_pm_trace("noirq R done %s err=%d", dev_name(dev), error);
+ 	complete_all(&dev->power.completion);
+ 	TRACE_RESUME(error);
+ 
+@@ -869,7 +877,9 @@
+ 		pm_dev_err(dev, state, async ? " async noirq" : " noirq", error);
+ 	}
+ 
++	venus_pm_trace("noirq R pre-sub %s", dev_name(dev));
+ 	dpm_async_resume_subordinate(dev, async_resume_noirq);
++	venus_pm_trace("noirq R post-sub %s", dev_name(dev));
+ }
+ 
+ static void async_resume_noirq(void *data, async_cookie_t cookie)
+@@ -880,6 +890,31 @@
+ 	put_device(dev);
+ }
+ 
++/* VENUS_V30_DIAG: show who owns dpm_list_mtx if re-acquiring it blocks. */
++static void venus_dpm_relock(void)
++{
++	if (!mutex_trylock(&dpm_list_mtx)) {
++		unsigned long raw = atomic_long_read(&dpm_list_mtx.owner);
++		struct task_struct *owner = (struct task_struct *)(raw & ~0x7UL);
++		char comm[16] = "?";
++		int pid = -1;
++		unsigned int state = 0;
++
++		if (owner) {
++			memcpy(comm, owner->comm, sizeof(comm) - 1);
++			comm[sizeof(comm) - 1] = '\0';
++			pid = owner->pid;
++			state = READ_ONCE(owner->__state);
++		}
++		venus_pm_trace("noirq R relock BLOCKED owner=%s/%d raw=%lx state=%x self=%s/%d",
++			       comm, pid, raw, state, current->comm, current->pid);
++		mutex_lock(&dpm_list_mtx);
++		venus_pm_trace("noirq R relocked after BLOCK");
++	} else {
++		venus_pm_trace("noirq R relocked");
++	}
++}
++
+ static void dpm_noirq_resume_devices(pm_message_t state)
+ {
+ 	struct device *dev;
+@@ -912,14 +947,24 @@
+ 			mutex_unlock(&dpm_list_mtx);
+ 
+ 			device_resume_noirq(dev, state, false);
++			venus_pm_trace("noirq R returned %s", dev_name(dev));
+ 
+ 			put_device(dev);
++			venus_pm_trace("noirq R put done %s", dev_name(dev));
+ 
+-			mutex_lock(&dpm_list_mtx);
++			venus_dpm_relock();
+ 		}
+ 	}
+ 	mutex_unlock(&dpm_list_mtx);
+-	async_synchronize_full();
++	venus_pm_trace("stage: dpm_resume_noirq loop done pm_async=%d",
++		       READ_ONCE(pm_async_enabled));
++	if (READ_ONCE(pm_async_enabled)) {
++		venus_pm_trace("stage: dpm_resume_noirq async_sync begin");
++		async_synchronize_full();
++		venus_pm_trace("stage: dpm_resume_noirq async_sync done");
++	} else {
++		venus_pm_trace("stage: dpm_resume_noirq async_sync skipped");
++	}
+ 	dpm_show_time(starttime, state, 0, "noirq");
+ 	if (READ_ONCE(async_error))
+ 		dpm_save_failed_step(SUSPEND_RESUME_NOIRQ);
+@@ -936,10 +981,16 @@
+  */
+ void dpm_resume_noirq(pm_message_t state)
+ {
++	venus_pm_trace("stage: dpm_resume_noirq enter");
+ 	dpm_noirq_resume_devices(state);
+-
++	venus_pm_trace("stage: dpm_resume_noirq devices done");
++	venus_pm_trace("stage: resume_device_irqs enter");
+ 	resume_device_irqs();
++	venus_pm_trace("stage: resume_device_irqs done");
++	venus_pm_trace("stage: wakeup_disarm_irqs enter");
+ 	device_wakeup_disarm_wake_irqs();
++	venus_pm_trace("stage: wakeup_disarm_irqs done");
++	venus_pm_trace("stage: dpm_resume_noirq exit");
+ }
+ 
+ static void async_resume_early(void *data, async_cookie_t cookie);
+@@ -1036,6 +1087,7 @@
+ 	ktime_t starttime = ktime_get();
+ 
+ 	trace_suspend_resume(TPS("dpm_resume_early"), state.event, true);
++	venus_pm_trace("stage: dpm_resume_early enter");
+ 
+ 	async_error = 0;
+ 	pm_transition = state;
+@@ -1061,19 +1113,24 @@
+ 
+ 			mutex_unlock(&dpm_list_mtx);
+ 
++			venus_pm_trace("early R %s", dev_name(dev));
+ 			device_resume_early(dev, state, false);
++			venus_pm_trace("early R returned %s", dev_name(dev));
+ 
+ 			put_device(dev);
++			venus_pm_trace("early R put done %s", dev_name(dev));
+ 
+-			mutex_lock(&dpm_list_mtx);
++			venus_dpm_relock();
+ 		}
+ 	}
+ 	mutex_unlock(&dpm_list_mtx);
+-	async_synchronize_full();
++	if (READ_ONCE(pm_async_enabled))
++		async_synchronize_full();
+ 	dpm_show_time(starttime, state, 0, "early");
+ 	if (READ_ONCE(async_error))
+ 		dpm_save_failed_step(SUSPEND_RESUME_EARLY);
+ 
++	venus_pm_trace("stage: dpm_resume_early exit");
+ 	trace_suspend_resume(TPS("dpm_resume_early"), state.event, false);
+ }
+ 
+@@ -1240,15 +1297,19 @@
+ 
+ 			mutex_unlock(&dpm_list_mtx);
+ 
++			venus_pm_trace("resume R %s", dev_name(dev));
+ 			device_resume(dev, state, false);
++			venus_pm_trace("resume R returned %s", dev_name(dev));
+ 
+ 			put_device(dev);
++			venus_pm_trace("resume R put done %s", dev_name(dev));
+ 
+-			mutex_lock(&dpm_list_mtx);
++			venus_dpm_relock();
+ 		}
+ 	}
+ 	mutex_unlock(&dpm_list_mtx);
+-	async_synchronize_full();
++	if (READ_ONCE(pm_async_enabled))
++		async_synchronize_full();
+ 	dpm_show_time(starttime, state, 0, NULL);
+ 	if (READ_ONCE(async_error))
+ 		dpm_save_failed_step(SUSPEND_RESUME);
+@@ -1356,9 +1417,12 @@
+  */
+ void dpm_resume_end(pm_message_t state)
+ {
++	venus_pm_trace("stage: dpm_resume_end enter");
+ 	dpm_resume(state);
++	venus_pm_trace("stage: dpm_resume_end dpm_resume done");
+ 	pm_restore_gfp_mask();
+ 	dpm_complete(state);
++	venus_pm_trace("stage: dpm_resume_end exit");
+ }
+ EXPORT_SYMBOL_GPL(dpm_resume_end);
+ 
+@@ -1495,6 +1559,7 @@
+ 	const char *info = NULL;
+ 	int error = 0;
+ 
++	venus_pm_trace("noirq S %s (%s)", dev_name(dev), dev_driver_string(dev));
+ 	TRACE_DEVICE(dev);
+ 	TRACE_SUSPEND(0);
+ 
+@@ -1556,6 +1621,7 @@
+ 		dpm_superior_set_must_resume(dev);
+ 
+ Complete:
++	venus_pm_trace("noirq S done %s err=%d", dev_name(dev), error);
+ 	complete_all(&dev->power.completion);
+ 	TRACE_SUSPEND(error);
+ 
+@@ -1627,7 +1693,8 @@
+ 
+ 	mutex_unlock(&dpm_list_mtx);
+ 
+-	async_synchronize_full();
++	if (READ_ONCE(pm_async_enabled))
++		async_synchronize_full();
+ 
+ 	error = READ_ONCE(async_error);
+ 	if (error)
+@@ -1649,13 +1716,17 @@
+ {
+ 	int ret;
+ 
++	venus_pm_trace("stage: dpm_suspend_noirq enter");
+ 	device_wakeup_arm_wake_irqs();
++	venus_pm_trace("stage: suspend_device_irqs enter");
+ 	suspend_device_irqs();
+-
++	venus_pm_trace("stage: suspend_device_irqs done");
+ 	ret = dpm_noirq_suspend_devices(state);
++	venus_pm_trace("stage: dpm_suspend_noirq devices done ret=%d", ret);
+ 	if (ret)
+ 		dpm_resume_noirq(resume_event(state));
+ 
++	venus_pm_trace("stage: dpm_suspend_noirq exit ret=%d", ret);
+ 	return ret;
+ }
+ 
+@@ -1783,6 +1854,7 @@
+ 	int error;
+ 
+ 	trace_suspend_resume(TPS("dpm_suspend_late"), state.event, true);
++	venus_pm_trace("stage: dpm_suspend_late enter");
+ 
+ 	pm_transition = state;
+ 	async_error = 0;
+@@ -1832,7 +1904,8 @@
+ 
+ 	mutex_unlock(&dpm_list_mtx);
+ 
+-	async_synchronize_full();
++	if (READ_ONCE(pm_async_enabled))
++		async_synchronize_full();
+ 
+ 	error = READ_ONCE(async_error);
+ 	if (error) {
+@@ -1840,6 +1913,7 @@
+ 		dpm_resume_early(resume_event(state));
+ 	}
+ 	dpm_show_time(starttime, state, error, "late");
++	venus_pm_trace("stage: dpm_suspend_late exit err=%d", error);
+ 	trace_suspend_resume(TPS("dpm_suspend_late"), state.event, false);
+ 	return error;
+ }
+@@ -2123,7 +2197,8 @@
+ 
+ 	mutex_unlock(&dpm_list_mtx);
+ 
+-	async_synchronize_full();
++	if (READ_ONCE(pm_async_enabled))
++		async_synchronize_full();
+ 
+ 	error = READ_ONCE(async_error);
+ 	if (error)
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -7,6 +7,7 @@
+ #define pr_fmt(fmt) "PM: " fmt
+ 
+ #include <linux/device.h>
++#include <linux/venus_pm_trace.h>
+ #include <linux/slab.h>
+ #include <linux/sched/signal.h>
+ #include <linux/capability.h>
+@@ -884,6 +885,7 @@
+ 	raw_spin_unlock_irqrestore(&events_lock, flags);
+ 
+ 	if (ret) {
++		venus_pm_trace("pm_wakeup_pending: events changed");
+ 		pm_pr_dbg("Wakeup pending, aborting suspend\n");
+ 		pm_print_active_wakeup_sources();
+ 	}
+@@ -894,8 +896,10 @@
+ 
+ void pm_system_wakeup(void)
+ {
++	venus_pm_trace("pm_system_wakeup: abort=%d", atomic_read(&pm_abort_suspend));
+ 	atomic_inc(&pm_abort_suspend);
+ 	s2idle_wake();
++	venus_pm_trace("pm_system_wakeup: done abort=%d", atomic_read(&pm_abort_suspend));
+ }
+ EXPORT_SYMBOL_GPL(pm_system_wakeup);
+ 
+@@ -925,6 +929,7 @@
+ {
+ 	unsigned long flags;
+ 
++	venus_pm_trace("pm_system_irq_wakeup: irq=%u", irq_number);
+ 	raw_spin_lock_irqsave(&wakeup_irq_lock, flags);
+ 
+ 	if (wakeup_irq[0] == 0)
+--- a/drivers/cpuidle/cpuidle.c
++++ b/drivers/cpuidle/cpuidle.c
+@@ -10,6 +10,7 @@
+ 
+ #include "linux/percpu-defs.h"
+ #include <linux/clockchips.h>
++#include <linux/venus_pm_trace.h>
+ #include <linux/kernel.h>
+ #include <linux/mutex.h>
+ #include <linux/sched.h>
+@@ -200,8 +201,12 @@
+ 	 * enabled when it exits and allows the tick to be frozen safely.
+ 	 */
+ 	index = find_deepest_state(drv, dev, latency_limit_ns, 0, true);
++	venus_pm_trace("cpuidle_s2idle: cpu=%d enter idx=%d",
++		       raw_smp_processor_id(), index);
+ 	if (index > 0) {
+ 		enter_s2idle_proper(drv, dev, index);
++		venus_pm_trace("cpuidle_s2idle: cpu=%d woke idx=%d",
++			       raw_smp_processor_id(), index);
+ 		local_irq_enable();
+ 	}
+ 	return index;
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -19,6 +19,7 @@
+ #include <linux/reboot.h>
+ #include <linux/slab.h>
+ #include <linux/suspend.h>
++#include <linux/venus_pm_trace.h>
+ 
+ #include <uapi/linux/psci.h>
+ 
+@@ -331,7 +332,12 @@
+ 
+ static void psci_sys_poweroff(void)
+ {
+-	invoke_psci_fn(PSCI_0_2_FN_SYSTEM_OFF, 0, 0, 0);
++	unsigned long ret;
++
++	/* Venus diagnostic: SYSTEM_OFF must never return; record it if it does. */
++	venus_pm_trace("psci_sys_poweroff: SYSTEM_OFF enter");
++	ret = invoke_psci_fn(PSCI_0_2_FN_SYSTEM_OFF, 0, 0, 0);
++	venus_pm_trace("psci_sys_poweroff: SYSTEM_OFF returned %ld", (long)ret);
+ }
+ 
+ #ifdef CONFIG_HIBERNATION

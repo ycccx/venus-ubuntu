@@ -1,0 +1,89 @@
+#!/bin/bash
+# venus-bringup - bring up the phone's hardware in the order the driver lines validated on the
+# device.  The modules are blacklisted against udev auto-loading on purpose (see
+# /etc/modprobe.d/venus-manual-load.conf): several only probe in a defined order.
+# Every step is idempotent; a failing step is reported and the later steps still run.
+#
+#   1 ADSP (remoteproc + QRTR)     audio-power-v2, usb-ucsi-v3 boot wrapper
+#   2 power + USB Type-C           probe_power_v1, usb-ucsi-v3 boot wrapper
+#   3 touch                        spi-geni-qcom + fts-spi-venus (polling; see the note there)
+#   4 WLAN                         wifi-power-v10 /init
+#   5 Bluetooth                    probe_bluetooth_power_v8 + MGMT public address
+#
+# Audio is NOT started here any more (2026-12-14, handoff §7): its distortion is not fixed, so the card
+# is brought up only by /usr/local/sbin/venus-audio-manual, which is run on purpose.  The ADSP step
+# stays: the battery information depends on it.
+set -u
+FAILED=()
+log() { echo "venus-bringup: $*"; logger -t venus-bringup -- "$*" 2>/dev/null || true; }
+bad() { log "ERROR: $*"; FAILED+=("$*"); }
+mod() { modprobe "$@" 2>&1 | logger -t venus-bringup -p user.err 2>/dev/null; [ "${PIPESTATUS[0]}" -eq 0 ]; }
+load() { local m; for m in "$@"; do mod "$m" || bad "modprobe $m"; done; }
+wait_for() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 1; done; return 1; }
+adsp_running() { [ "$(cat "$ADSP/state" 2>/dev/null)" = running ]; }
+apr_ready() { [ -n "$(ls /sys/bus/aprbus/devices 2>/dev/null)" ]; }
+# The wireless interface is recognised by what it is, not by its name (udev is told to keep
+# wlan0, see /etc/systemd/network/10-venus-wlan.link, but nothing here relies on that).
+wlan_name() { local d; for d in /sys/class/net/*; do [ -e "$d/phy80211" ] && { basename "$d"; return 0; }; done; return 1; }
+has_wlan() { wlan_name >/dev/null; }
+has_hci0() { [ -e /sys/class/bluetooth/hci0 ]; }
+
+echo "venus-bringup: step 1 ADSP" > /dev/kmsg
+# 1. ADSP: QRTR transport first, then the remoteproc driver, then "start"
+load qrtr qrtr-smd qcom_glink_smem qcom_common mdt_loader qcom_sysmon qcom_q6v5 qcom_pil_info qcom_q6v5_pas
+adsp_find() { local r; for r in /sys/class/remoteproc/remoteproc*; do
+    [ -r "$r/name" ] && [ "$(cat "$r/name")" = adsp ] && { echo "$r"; return 0; }; done; return 1; }
+ADSP=$(wait_for 15 adsp_find || true)
+
+if [ -z "$ADSP" ]; then
+    bad "ADSP remoteproc not found"
+else
+    log "ADSP: $ADSP ($(cat "$ADSP/firmware" 2>/dev/null))"
+    adsp_running || echo start > "$ADSP/state"
+    wait_for 15 adsp_running || bad "ADSP did not start ($(cat "$ADSP/state" 2>/dev/null))"
+    wait_for 15 apr_ready || log "warning: no APR service announced yet"
+fi
+
+echo "venus-bringup: step 2 POWER" > /dev/kmsg
+# 2. Power (battery, charging, thermal) and the USB Type-C stack that owns the USB role
+load nvmem_qcom-spmi-sdam qcom-spmi-adc-tm5 thermal-generic-adc pmic_glink \
+     typec typec_ucsi ucsi_glink usbhid qcom_smbx qcom_battmgr
+
+echo "venus-bringup: step 3 TOUCH" > /dev/kmsg
+# 3. Touch.  The SPI controller first, then the FTS driver on the bus it creates (SE11 = spi@a8c000,
+#    the engine the vendor tree uses; the node sits in the integrated device tree).  The driver polls
+#    the FIFO every 20 ms and does not enable its interrupt - see deploy/persist/touch/SOURCE.txt.
+load spi-geni-qcom
+load fts-spi-venus
+has_touch() { grep -q -a 'venus-fts-ts' /proc/bus/input/devices 2>/dev/null; }
+wait_for 10 has_touch || bad "the touchscreen (venus-fts-ts) did not register"
+
+echo "venus-bringup: step 4 WLAN" > /dev/kmsg
+# 4. WLAN.  cfg80211 has to be there before mac80211 / ath11k.
+load rfkill mhi qrtr-mhi phy-qcom-qmp-pcie libarc4 ecc ecdh_generic cfg80211 mac80211 ath11k ath11k_pci
+if ! wait_for 20 has_wlan; then
+    echo 0000:01:00.0 > /sys/bus/pci/drivers/ath11k_pci/bind 2>/dev/null
+    wait_for 20 has_wlan || bad "the WLAN interface did not appear"
+fi
+if wlan=$(wlan_name); then
+    iw dev "$wlan" set power_save off 2>/dev/null || true     # power save costs ~170 ms latency
+    iw reg set CN 2>/dev/null || true                        # the firmware defaults to US
+fi
+
+echo "venus-bringup: step 5 BLUETOOTH" > /dev/kmsg
+# 5. Bluetooth.  serdev brings the controller up UNCONFIGURED; BlueZ only uses it once the
+# public address has been set over MGMT (bt_mgmt_setaddr reads it back with an ioctl first).
+load hci_uart
+if wait_for 15 has_hci0; then
+    [ -x /usr/local/sbin/bt_mgmt_setaddr ] && /usr/local/sbin/bt_mgmt_setaddr
+else
+    bad "hci0 did not appear"
+fi
+
+if [ ${#FAILED[@]} -ne 0 ]; then
+    echo "venus-bringup: step 6 DONE-FAILED" > /dev/kmsg
+    log "finished with ${#FAILED[@]} problem(s): ${FAILED[*]}"
+    exit 1
+fi
+echo "venus-bringup: step 6 DONE-ALL" > /dev/kmsg
+log "all hardware up: adsp=${ADSP##*/} touch=$(has_touch && echo yes || echo no) wlan=$(wlan_name || echo none) hci0=$(has_hci0 && echo yes || echo no)"

@@ -1,0 +1,8 @@
+{
+  "uuid": "venus-brightness-fix@venus.local",
+  "name": "Venus Brightness Fix (Perceptual Slider + Smooth Auto)",
+  "description": "Ignore stale backlight echoes from async logind writes; map slider brightness through a gamma 2.2 perceptual curve; smooth automatic brightness updates with a low-pass filter, slew limit and deadband; guard all backlight writes against an empty backlight list; safe across monitor reconfigurations (stops working on scales the Shell has replaced).",
+  "shell-version": ["50", "50.1"],
+  "url": "https://localhost/",
+  "version": 4
+}

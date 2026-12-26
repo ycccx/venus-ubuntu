@@ -1,0 +1,9 @@
+{
+  "uuid": "venus-auto-rotate@venus.local",
+  "name": "Venus Auto Rotate (works with external keyboards)",
+  "description": "Reads iio-sensor-proxy AccelerometerOrientation directly and applies the matching monitor transform through Mutter DisplayConfig, so auto-rotation keeps working when a Bluetooth/USB keyboard or mouse disables ClutterSeat touch-mode. Respects the standard rotation-lock setting.",
+  "shell-version": ["50", "50.1"],
+  "session-modes": ["user", "unlock-dialog"],
+  "url": "https://localhost/",
+  "version": 4
+}

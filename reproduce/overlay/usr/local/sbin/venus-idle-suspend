@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""venus-idle-suspend: adaptive auto-suspend for the Xiaomi 11 Ubuntu port.
+
+Runs from venus-idle-suspend.timer every 2 minutes.  It suspends only when:
+  * the logind seat has been idle (screen blanked by GNOME) for IDLE_SECONDS
+    of continuous checks;
+  * the battery is discharging (AC/charging never auto-suspends);
+  * no active workload is detected during a SAMPLE_SECONDS sample:
+      - total system CPU below SYSTEM_CPU_BUSY_PCT (all-core equivalent)
+      - optionally a named process group below HEAVY_PROC_CPU_PCT of one core
+        (HEAVY_PROC_NAMES, comma separated, empty by default)
+      - all non-loopback network traffic below NET_BUSY_KBPS
+  * no explicit logind sleep inhibitor blocks suspend (systemd checks this too).
+
+An open but idle window of such an app stays below the CPU and network
+thresholds, so it does not keep the phone awake forever; an app that is
+actively working (CPU or network) resets the idle streak.
+
+Usage: venus-idle-suspend [--dry-run] [--status] [--reset]
+Config: /etc/venus-idle-suspend.conf (KEY=VALUE overrides)
+State:  /run/venus-idle-suspend.state
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+CONF = "/etc/venus-idle-suspend.conf"
+STATE = "/run/venus-idle-suspend.state"
+DEFAULTS = {
+    "ENABLED": 1,
+    "IDLE_SECONDS": 300,        # continuous idle after logind IdleHint=yes
+    "SAMPLE_SECONDS": 3.0,
+    "SYSTEM_CPU_BUSY_PCT": 8.0, # percent of all cores
+    "HEAVY_PROC_NAMES": "",     # comma separated cmdline/comm substrings; empty = check disabled
+    "HEAVY_PROC_CPU_PCT": 3.0,  # percent of one core, summed over the matching procs
+    "NET_BUSY_KBPS": 40.0,
+    "BATTERY_ONLY": 1,
+}
+
+
+def log(msg):
+    try:
+        import syslog
+        syslog.openlog("venus-idle-suspend")
+        syslog.syslog(syslog.LOG_INFO, msg)
+        syslog.closelog()
+    except Exception:
+        pass
+    print(msg)
+
+
+def load_conf():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONF, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k in cfg:
+                    cfg[k] = type(cfg[k])(v.strip())
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+def run(argv, timeout=16):
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except Exception as e:
+        return 255, "", str(e)
+
+
+def seat_idle():
+    rc, out, _ = run(["loginctl", "show-seat", "seat0", "-p", "IdleHint"])
+    return rc == 0 and out.strip() == "IdleHint=yes"
+
+
+def battery_state():
+    """Return (is_battery_present, status, capacity)."""
+    for path in sorted(glob.glob("/sys/class/power_supply/*")):
+        try:
+            with open(os.path.join(path, "type")) as f:
+                if f.read().strip() != "Battery":
+                    continue
+            with open(os.path.join(path, "status")) as f:
+                status = f.read().strip()
+            try:
+                with open(os.path.join(path, "capacity")) as f:
+                    cap = f.read().strip()
+            except OSError:
+                cap = "?"
+            return True, status, cap
+        except OSError:
+            continue
+    return False, "unknown", "?"
+
+
+def read_cpu_total():
+    with open("/proc/stat") as f:
+        vals = [int(x) for x in f.readline().split()[1:]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    total = sum(vals[:8])
+    return total, idle
+
+
+def read_net_bytes():
+    total = 0
+    with open("/proc/net/dev") as f:
+        for line in f.readlines()[2:]:
+            name, data = line.split(":", 1)
+            if name.strip() == "lo":
+                continue
+            cols = data.split()
+            total += int(cols[0]) + int(cols[8])
+    return total
+
+
+def is_heavy_pid(pid, names):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace").lower()
+        if any(n in cmd for n in names):
+            return True
+        with open(f"/proc/{pid}/comm") as f:
+            comm = f.read().strip().lower()
+        return any(n in comm for n in names)
+    except OSError:
+        return False
+
+
+def read_heavy_ticks(names):
+    total = 0
+    pids = 0
+    if not names:
+        return total, pids
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        if not is_heavy_pid(d, names):
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                rest = f.read().rsplit(')', 1)[1].split()
+            # rest[0] is state (field 3); utime is field 14 -> rest[11]
+            total += int(rest[11]) + int(rest[12])
+            pids += 1
+        except (OSError, IndexError, ValueError):
+            continue
+    return total, pids
+
+
+def sample(cfg):
+    secs = max(1.0, float(cfg["SAMPLE_SECONDS"]))
+    clk = os.sysconf("SC_CLK_TCK")
+    names = [n.strip().lower() for n in str(cfg["HEAVY_PROC_NAMES"]).split(",") if n.strip()]
+    c0, i0 = read_cpu_total()
+    n0 = read_net_bytes()
+    h0, pids = read_heavy_ticks(names)
+    time.sleep(secs)
+    c1, i1 = read_cpu_total()
+    n1 = read_net_bytes()
+    h1, _ = read_heavy_ticks(names)
+    dt = max(c1 - c0, 1)
+    sys_pct = 100.0 * (1.0 - (i1 - i0) / dt)
+    net_kbps = max(0, n1 - n0) / secs / 1024.0
+    # percent of a single core
+    heavy_pct = 100.0 * max(0, h1 - h0) / (secs * clk)
+    reasons = []
+    if sys_pct >= cfg["SYSTEM_CPU_BUSY_PCT"]:
+        reasons.append(f"system CPU {sys_pct:.1f}% >= {cfg['SYSTEM_CPU_BUSY_PCT']}%")
+    if pids and heavy_pct >= cfg["HEAVY_PROC_CPU_PCT"]:
+        reasons.append(f"heavy proc CPU {heavy_pct:.1f}% >= {cfg['HEAVY_PROC_CPU_PCT']}%")
+    if net_kbps >= cfg["NET_BUSY_KBPS"]:
+        reasons.append(f"network {net_kbps:.1f} KB/s >= {cfg['NET_BUSY_KBPS']}")
+    return reasons, {"sys_pct": round(sys_pct, 2), "net_kbps": round(net_kbps, 1),
+                     "heavy_pct": round(heavy_pct, 2), "heavy_pids": pids}
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    try:
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(st, f)
+        os.replace(STATE + ".tmp", STATE)
+    except OSError:
+        pass
+
+
+def clear_state():
+    try:
+        os.unlink(STATE)
+    except OSError:
+        pass
+
+
+def main():
+    args = set(sys.argv[1:])
+    cfg = load_conf()
+    if "--reset" in args:
+        clear_state()
+        print("state cleared")
+        return 0
+    if not cfg["ENABLED"]:
+        if "--status" in args or "--dry-run" in args:
+            print("DISABLED by config")
+        return 0
+    if not os.path.exists("/sys/power/state"):
+        return 0
+
+    now = time.time()
+    st = load_state()
+    if "since" not in st:
+        st = {"since": now, "last": ""}
+    idle = seat_idle()
+    has_bat, bat_status, cap = battery_state()
+    battery_ok = (not cfg["BATTERY_ONLY"]) or (has_bat and bat_status == "Discharging")
+
+    if "--status" in args:
+        print(json.dumps({"idle": idle, "battery": [has_bat, bat_status, cap],
+                          "battery_ok": battery_ok, "state": st,
+                          "pm_async": open("/sys/power/pm_async").read().strip()
+                          if os.path.exists("/sys/power/pm_async") else "?"}, ensure_ascii=False))
+        return 0
+
+    if not idle:
+        if st.get("since") != now:
+            clear_state()
+        if "--dry-run" in args:
+            print("idle=no -> nothing")
+        return 0
+    if not battery_ok:
+        clear_state()
+        if "--dry-run" in args:
+            print(f"idle=yes but battery not discharging ({has_bat},{bat_status},{cap}) -> skip")
+        return 0
+
+    busy, info = sample(cfg)
+    if busy:
+        clear_state()
+        msg = "busy, keep awake: " + "; ".join(busy) + f" {info}"
+        if "--dry-run" in args:
+            print(msg)
+        return 0
+
+    # reset the streak if the idle timestamp is older than 24h or missing
+    since = st.get("since", now)
+    if since > now or now - since > 86400:
+        since = now
+    elapsed = now - since
+    st = {"since": since, "last": time.strftime("%Y-%m-%d %H:%M:%S"), "info": info}
+    save_state(st)
+    msg = (f"idle {int(elapsed)}s/{cfg['IDLE_SECONDS']}s, clean ({info}), "
+           f"battery {cap}% {bat_status}")
+    if elapsed < cfg["IDLE_SECONDS"]:
+        if "--dry-run" in args:
+            print(msg + " -> waiting")
+        return 0
+    if "--dry-run" in args:
+        print(msg + " -> WOULD SUSPEND")
+        return 0
+
+    log("suspending: " + msg)
+    rc, out, err = run(["systemctl", "suspend"], timeout=60)
+    log(f"systemctl suspend rc={rc} {out} {err}")
+    clear_state()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

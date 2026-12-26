@@ -1,0 +1,13 @@
+[Unit]
+Description=Venus: force s2idle and pm_async=0 before every suspend
+Documentation=file:///sys/power/mem_sleep
+DefaultDependencies=no
+After=sysinit.target
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo s2idle > /sys/power/mem_sleep; if [ -w /sys/power/pm_async ]; then echo 0 > /sys/power/pm_async; fi'
+
+[Install]
+WantedBy=sleep.target

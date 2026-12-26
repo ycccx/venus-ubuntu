@@ -1,0 +1,89 @@
+#!/bin/sh
+# venus-zram-setup - create /dev/zram0 as compressed swap
+# Default size is auto-selected like Android tiers:
+#   MemTotal >= 6 GiB -> 8 GiB, >= 3 GiB -> 4 GiB, otherwise 2 GiB
+# A fixed SIZE can be forced with VENUS_ZRAM_SIZE (e.g. 8G).
+# zram only consumes RAM when pages are actually swapped, so the 8 GiB disk
+# is a logical upper bound, not a preallocation.
+set -e
+
+SYS=/sys/block/zram0
+DEV=/dev/zram0
+
+mem_total_kb() {
+    awk '/^MemTotal:/ { print $2 }' /proc/meminfo
+}
+
+auto_size() {
+    total=$(mem_total_kb)
+    if [ "${total:-0}" -ge $((6 * 1024 * 1024)) ]; then
+        echo 8G
+    elif [ "${total:-0}" -ge $((3 * 1024 * 1024)) ]; then
+        echo 4G
+    else
+        echo 2G
+    fi
+}
+
+size_to_bytes() {
+    case "$1" in
+        *[Gg]) echo $(( ${1%[Gg]} * 1024 * 1024 * 1024 )) ;;
+        *[Mm]) echo $(( ${1%[Mm]} * 1024 * 1024 )) ;;
+        *[Kk]) echo $(( ${1%[Kk]} * 1024 )) ;;
+        *) echo "$1" ;;
+    esac
+}
+
+SIZE=${VENUS_ZRAM_SIZE:-auto}
+[ "$SIZE" = "auto" ] && SIZE=$(auto_size)
+WANT_BYTES=$(size_to_bytes "$SIZE")
+
+[ -e "$SYS" ] || modprobe zram 2>/dev/null || true
+[ -e "$SYS" ] || { echo "venus-zram: /sys/block/zram0 missing (zram module not loaded?)"; exit 0; }
+
+current=$(cat "$SYS/disksize" 2>/dev/null || echo 0)
+if [ "$current" != "$WANT_BYTES" ] && [ "$current" != "0" ]; then
+    swapped_in=$(swapon --show=NAME --noheadings 2>/dev/null | grep -cx "$DEV" || true)
+    used_kb=0
+    if [ "${swapped_in:-0}" -gt 0 ]; then
+        used_kb=$(awk -v d="$DEV" '$1 == d { print $4 }' /proc/swaps 2>/dev/null || echo 0)
+    fi
+    if [ "${used_kb:-0}" -gt 0 ]; then
+        echo "venus-zram: $DEV is in use (${used_kb} KiB swapped); keeping current size $current bytes"
+        exit 0
+    fi
+    [ "${swapped_in:-0}" -gt 0 ] && swapoff "$DEV" 2>/dev/null || true
+    sleep 0.2
+    if ! echo 1 > "$SYS/reset" 2>/dev/null; then
+        echo "venus-zram: $DEV busy, cannot resize; keeping current size $current bytes"
+        exit 0
+    fi
+    current=0
+fi
+
+if [ "$current" = "$WANT_BYTES" ]; then
+    if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx "$DEV"; then
+        swapon -p 100 "$DEV" 2>/dev/null || true
+    fi
+    echo "venus-zram: $DEV already active, size $(cat "$SYS/disksize") bytes, algo $(cat "$SYS/comp_algorithm")"
+    exit 0
+fi
+
+# Pick the fastest available compressor, Android-style: lz4 > zstd > lzo-rle.
+AVAIL=$(cat "$SYS/comp_algorithm" 2>/dev/null || true)
+if echo " $AVAIL " | grep -qw "lz4"; then
+    ALGO=lz4
+elif echo " $AVAIL " | grep -qw "lz4hc"; then
+    ALGO=lz4hc
+elif echo " $AVAIL " | grep -qw "zstd"; then
+    ALGO=zstd
+elif echo " $AVAIL " | grep -qw "lzo-rle"; then
+    ALGO=lzo-rle
+else
+    ALGO=$(echo "$AVAIL" | sed 's/\[\([^]]*\)\].*/\1/')
+fi
+echo "$ALGO" > "$SYS/comp_algorithm"
+echo "$WANT_BYTES" > "$SYS/disksize"
+mkswap -L zram-swap "$DEV" >/dev/null
+swapon -p 100 "$DEV"
+echo "venus-zram: $DEV active, size $(cat "$SYS/disksize") bytes, algo $(cat "$SYS/comp_algorithm")"

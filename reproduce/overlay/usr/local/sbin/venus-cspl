@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Small helper for the Venus CS35L41 cspl debugfs (v72 module).
+
+Run on the phone as root.  The cspl file accepts:
+  L                 list coefficient controls
+  R NAME            read control -> cat cspl
+  W NAME HEXBYTES   write control (raw bytes as hex)
+
+Delta files (vendor spk{1,2}_{playback,voice}_delta.txt) are decimal token
+lists; the first token is the total count including itself, and every token is
+written as a big-endian 32-bit word (the vendor driver does rev16/rev32 on LE).
+"""
+
+import argparse
+import glob
+import os
+import sys
+import time
+
+ROOT = "/sys/kernel/debug/asoc/Venus CS35L41 TDM"
+ADDRS = {"0040": "", "0042": ""}
+
+
+def cspl_path(addr):
+    # I2C bus number can change across boots (2-0040 vs 3-0040); match the device suffix.
+    matches = sorted(glob.glob(os.path.join(ROOT, "cs35l41.*-" + addr)))
+    if not matches:
+        raise SystemExit("no debugfs node for %s under %s" % (addr, ROOT))
+    return os.path.join(matches[0], "cspl")
+
+
+def cmd(addr, text):
+    path = cspl_path(addr)
+    with open(path, "w", encoding="ascii") as f:
+        f.write(text + "\n")
+    with open(path, "r", encoding="ascii") as f:
+        return f.read().strip()
+
+
+def encode_delta(path):
+    with open(path, "r", encoding="ascii") as f:
+        toks = [int(x) for x in f.read().replace(",", " ").split()]
+    if not toks:
+        raise SystemExit("empty delta file")
+    if toks[0] != len(toks):
+        raise SystemExit("delta count mismatch: first=%d tokens=%d" % (toks[0], len(toks)))
+    return b"".join((t & 0xFFFFFFFF).to_bytes(4, "big") for t in toks)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--addr", choices=sorted(ADDRS), default="0040")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    p = sub.add_parser("read"); p.add_argument("name")
+    p = sub.add_parser("write"); p.add_argument("name"); p.add_argument("hex")
+    p = sub.add_parser("delta"); p.add_argument("file")
+    p.add_argument("--no-command", action="store_true")
+    p = sub.add_parser("command"); p.add_argument("value", type=int)
+    args = ap.parse_args()
+
+    if args.cmd == "list":
+        print(cmd(args.addr, "L"), end="")
+    elif args.cmd == "read":
+        print(cmd(args.addr, "R " + args.name))
+    elif args.cmd == "write":
+        print(cmd(args.addr, "W %s %s" % (args.name, args.hex)))
+    elif args.cmd == "command":
+        h = (args.value & 0xFFFFFFFF).to_bytes(4, "big").hex()
+        print(cmd(args.addr, "W CSPL_COMMAND " + h))
+    elif args.cmd == "delta":
+        payload = encode_delta(args.file).hex()
+        print("delta bytes=%d" % (len(payload) // 2))
+        print("write:", cmd(args.addr, "W CSPL_UPDATE_PARAMS_CONFIG " + payload))
+        if not args.no_command:
+            print("command:", cmd(args.addr, "W CSPL_COMMAND 00000008"))
+            for i in range(5):
+                time.sleep(0.1)
+                print("state:", cmd(args.addr, "R CSPL_STATE"))
+
+
+if __name__ == "__main__":
+    main()

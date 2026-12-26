@@ -1,0 +1,6 @@
+# venus: allow the desktop user (venus) to drive the PM8350C flash LED torch
+# through the leds-qcom-flash class devices (led-0: channels 1+4, led-1: 2+3).
+# Installed as /etc/udev/rules.d/70-venus-flash.rules; takes effect on boot when
+# the kernel creates the LED devices, or via
+#   udevadm control --reload-rules && udevadm trigger --subsystem-match=leds
+SUBSYSTEM=="leds", KERNEL=="*:flash-*", ACTION=="add|change", RUN+="/bin/chgrp venus /sys%p/brightness", RUN+="/bin/chmod 0660 /sys%p/brightness"

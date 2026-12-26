@@ -1,0 +1,8 @@
+{
+  "uuid": "venus-touch-bar@venus.local",
+  "name": "Venus Touch-Friendly Top Bar & Quick Settings",
+  "description": "Phone touch adaptation: keep the top panel at 48 px with larger status icons/padding (status bar itself is not scaled further), enlarge the Quick Settings popup into a phone control centre (2 x 19em tiles, taller toggles/sliders, bigger labels/icons, thicker slider), add swipe-down-from-top-bar to open Quick Settings, and trigger a subtle haptic pulse on on-screen keyboard key presses, and move the date/time clock into the left panel box so it no longer collides with right-hand indicators.",
+  "shell-version": ["50", "50.1"],
+  "url": "https://localhost/",
+  "version": 7
+}

@@ -1,0 +1,256 @@
+/* venus-power-menu@venus.local
+ * Ubuntu/Yaru-styled full-screen power overlay for the 720x1600 logical
+ * phone screen.  Aubergine tint + orange accent, three swipe-right rows:
+ * 关机 (danger accent), 重启, Fastboot.
+ */
+.venus-power-overlay {
+  background-color: transparent;
+}
+
+.venus-power-backdrop {
+  background-color: rgba(20, 6, 18, 0.78);
+}
+
+/* Used on top of the frozen, blurred stage screenshot. */
+.venus-power-backdrop.venus-power-backdrop-photo {
+  background-color: rgba(20, 6, 18, 0.38);
+}
+
+.venus-power-shot {
+  background-color: transparent;
+}
+
+.venus-power-content {
+  spacing: 42px;
+  padding-top: 40px;
+  padding-bottom: 40px;
+  padding-left: 40px;
+  padding-right: 40px;
+}
+
+.venus-power-header {
+  spacing: 8px;
+}
+
+.venus-power-accent {
+  min-width: 56px;
+  min-height: 5px;
+  border-radius: 3px;
+  background-color: #e95420;
+  margin-bottom: 10px;
+}
+
+.venus-power-title {
+  font-size: 24pt;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.venus-power-subtitle {
+  font-size: 11.5pt;
+  color: rgba(255, 255, 255, 0.70);
+}
+
+.venus-power-rows {
+  spacing: 18px;
+}
+
+/* Explicit spacing classes for the two layout containers (no GObject
+ * spacing construct property on St.BoxLayout in GNOME Shell 50). */
+.venus-power-portrait-box {
+  spacing: 18px;
+}
+
+.venus-power-landscape-box {
+  spacing: 8px;
+}
+
+.venus-power-main {
+  spacing: 36px;
+}
+
+.venus-power-row {
+  min-width: 600px;
+  max-width: 600px;
+  min-height: 112px;
+  padding-top: 18px;
+  padding-bottom: 18px;
+  padding-left: 22px;
+  padding-right: 24px;
+  border-radius: 28px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background-color: rgba(42, 20, 40, 0.80);
+  spacing: 22px;
+}
+
+.venus-power-row-danger {
+  border-color: rgba(233, 84, 32, 0.58);
+  background-color: rgba(78, 26, 17, 0.78);
+}
+
+.venus-power-row-dragging {
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.venus-power-row-ready {
+  border-color: #f27a4b;
+  background-color: rgba(233, 84, 32, 0.36);
+}
+
+.venus-power-icon-wrap {
+  min-width: 74px;
+  min-height: 74px;
+  border-radius: 22px;
+  background-color: rgba(255, 255, 255, 0.12);
+  padding: 0;
+}
+
+.venus-power-icon-danger {
+  background-color: #e95420;
+}
+
+.venus-power-row-icon {
+  color: #ffffff;
+}
+
+.venus-power-row-text {
+  spacing: 5px;
+}
+
+.venus-power-row-title {
+  font-size: 18pt;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.venus-power-row-desc {
+  font-size: 10.5pt;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.venus-power-trailing {
+  spacing: 6px;
+}
+
+.venus-power-swipe-hint {
+  font-size: 10.5pt;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.venus-power-chevron {
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.venus-power-row-danger .venus-power-swipe-hint {
+  color: rgba(255, 200, 176, 0.78);
+}
+
+.venus-power-row-danger .venus-power-chevron {
+  color: rgba(255, 190, 160, 0.82);
+}
+
+.venus-power-footer {
+  font-size: 11pt;
+  color: rgba(255, 255, 255, 0.58);
+}
+
+/* Landscape: centered 2x2 grid of large cards (1600x720 logical screen).
+ * Each tile is 430x190, so the whole grid is 876x396 and leaves generous
+ * space for the header and footer. */
+.venus-power-content.venus-power-landscape {
+  spacing: 10px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  padding-left: 36px;
+  padding-right: 36px;
+}
+
+.venus-power-header-landscape {
+  spacing: 2px;
+}
+
+.venus-power-accent-landscape {
+  min-width: 44px;
+  min-height: 4px;
+  margin-bottom: 2px;
+}
+
+.venus-power-title-landscape {
+  font-size: 15pt;
+}
+
+.venus-power-subtitle-landscape {
+  font-size: 9.5pt;
+}
+
+.venus-power-main-landscape {
+  spacing: 10px;
+}
+
+.venus-power-landscape-box {
+  spacing: 16px;
+}
+
+.venus-power-landscape-tile-row {
+  spacing: 16px;
+}
+
+.venus-power-tile {
+  min-width: 430px;
+  max-width: 430px;
+  min-height: 190px;
+  max-height: 190px;
+  padding-top: 14px;
+  padding-bottom: 14px;
+  padding-left: 16px;
+  padding-right: 16px;
+  border-radius: 26px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background-color: rgba(42, 20, 40, 0.80);
+  spacing: 8px;
+}
+
+.venus-power-tile.venus-power-row-danger {
+  border-color: rgba(233, 84, 32, 0.58);
+  background-color: rgba(78, 26, 17, 0.78);
+}
+
+.venus-power-tile.venus-power-row-dragging {
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.venus-power-tile.venus-power-row-ready {
+  border-color: #f27a4b;
+  background-color: rgba(233, 84, 32, 0.36);
+}
+
+.venus-power-tile-icon-wrap {
+  min-width: 58px;
+  min-height: 58px;
+  border-radius: 18px;
+  background-color: rgba(255, 255, 255, 0.12);
+  padding: 0;
+}
+
+.venus-power-tile-title {
+  font-size: 14pt;
+  font-weight: bold;
+  color: #ffffff;
+}
+
+.venus-power-tile-desc {
+  font-size: 9pt;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.venus-power-tile-hint {
+  spacing: 3px;
+}
+
+.venus-power-tile .venus-power-swipe-hint {
+  font-size: 8.5pt;
+}
+
+.venus-power-footer-landscape {
+  font-size: 9pt;
+}

@@ -1,0 +1,9 @@
+# 统一 LF，避免在 Windows 上编辑后把 CRLF 带进补丁和脚本
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gz  binary
+*.xz  binary
+*.zst binary

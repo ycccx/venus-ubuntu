@@ -1,0 +1,146 @@
+/* venus-touch-bar@venus.local
+ *
+ * Phone-friendly GNOME Shell touch UI (Yaru theme, scale 2.0 -> 720x1600
+ * logical px, top bar 48 logical px = 96 physical px).
+ *
+ * 1) Top bar: keep the enlarged 48 px panel and spacious status buttons
+ *    (icons 20 px, larger horizontal padding) so fingertips can hit them.
+ * 2) Quick Settings popup: the default 2 x 12em grid is desktop-sized
+ *    (~400 logical px wide on a 720 px screen).  Scale every tile and
+ *    slider up to a phone control-centre: 2 x 19em tiles (~620 px popup,
+ *    ~86 % of screen width), taller tiles (4.6em), bigger labels/icons
+ *    and a thicker slider with a larger handle.  Top bar stays untouched.
+ */
+#panel {
+  height: 48px;
+  font-size: 11pt;
+}
+
+#panel .panel-button {
+  border: 4px solid transparent;
+  -natural-hpadding: 14px;
+  -minimum-hpadding: 10px;
+}
+
+#panel .panel-button .system-status-icon {
+  icon-size: 20px;
+  padding: 0 4px;
+  margin: 0 2px;
+}
+
+#panel .panel-button .panel-status-indicators-box {
+  spacing: 6px;
+}
+
+/* ---- Quick Settings: phone-sized control centre ---- */
+.quick-settings {
+  padding: 24px;
+  border-radius: 32px;
+  font-size: 11pt;
+}
+
+.quick-settings-grid {
+  spacing-rows: 16px;
+  spacing-columns: 16px;
+}
+
+.quick-settings-grid > .quick-toggle,
+.quick-settings-grid > .quick-toggle-has-menu {
+  min-width: 19em;
+  max-width: 19em;
+  min-height: 4.6em;
+  border-radius: 24px;
+}
+
+.quick-settings .quick-toggle > StBoxLayout {
+  spacing: 12px;
+}
+
+.quick-settings .quick-toggle .quick-toggle-icon {
+  icon-size: 28px;
+}
+
+.quick-settings .quick-toggle .quick-toggle-title {
+  font-size: 12pt;
+}
+
+.quick-settings .quick-slider {
+  min-height: 4.4em;
+  border-radius: 24px;
+}
+
+.quick-settings .quick-slider > StBoxLayout {
+  spacing: 10px;
+}
+
+.quick-settings .quick-slider .icon-button {
+  padding: 10px;
+}
+
+.quick-settings .quick-slider StIcon {
+  icon-size: 26px;
+}
+
+.quick-settings .slider {
+  -barlevel-height: 10px;
+  -slider-handle-radius: 15px;
+}
+
+.quick-settings .quick-settings-system-item > StBoxLayout {
+  spacing: 16px;
+}
+
+.quick-settings .quick-settings-system-item StIcon {
+  icon-size: 24px;
+}
+
+/* ---- Rounded screen corners (Xiaomi 11, 1440x3200 @ scale 2) ----
+ * Keep the Activities button and right-side status cluster inside the
+ * physical corner radius, and lift the dock's Show Apps button away
+ * from the bottom-left corner (paired with height-fraction 0.87). */
+#panelLeft {
+  padding-left: 46px;
+}
+
+#panelRight {
+  padding-right: 46px;
+}
+
+#panelCenter {
+  padding-left: 8px;
+  padding-right: 8px;
+}
+
+/* ---- On-screen keyboard: touch-friendly candidate row ----
+ * GNOME Shell puts IBus candidates into the .word-suggestions strip at
+ * the top of the OSK.  Yaru's desktop padding gives small tap targets on
+ * a 720 px wide phone screen; enlarge them without changing the keys. */
+.word-suggestions {
+  spacing: 10px;
+  padding: 10px 14px;
+  min-height: 56px;
+  font-size: 12pt;
+}
+
+.word-suggestions StButton {
+  min-width: 56px;
+  min-height: 44px;
+  padding: 8px 20px;
+  border-radius: 12px;
+}
+
+/* Standalone IBus candidate popup (when OSK is hidden). */
+.candidate-popup-content {
+  padding: 10px;
+  spacing: 8px;
+  border-radius: 18px;
+}
+
+.candidate-box {
+  padding: 10px 16px;
+  border-radius: 12px;
+}
+
+.candidate-page-button {
+  padding: 10px;
+}

@@ -1,0 +1,2 @@
+# Venus: AW8697 haptic motor -> feedbackd + accessible by desktop user
+SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="input", ATTRS{name}=="aw8697-haptics", OWNER="venus", MODE="0600", TAG+="uaccess", ENV{FEEDBACKD_TYPE}="vibra"

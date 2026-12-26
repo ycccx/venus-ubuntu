@@ -1,0 +1,8 @@
+{
+  "uuid": "venus-ime-bar@venus.local",
+  "name": "Venus IME Candidate Bar",
+  "description": "Suppresses GNOME Shell's built-in OSK suggestion row (which shrinks the keys and only shows 5 candidates) and replaces it with a touch candidate bar above the keyboard with previous/next page buttons wired to IBus.",
+  "shell-version": ["50", "50.1"],
+  "url": "https://localhost/",
+  "version": 5
+}

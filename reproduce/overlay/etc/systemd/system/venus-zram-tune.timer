@@ -1,0 +1,12 @@
+[Unit]
+Description=Run adaptive zram swap tuning every 15s
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=15s
+AccuracySec=5s
+Persistent=false
+Unit=venus-zram-tune.service
+
+[Install]
+WantedBy=timers.target

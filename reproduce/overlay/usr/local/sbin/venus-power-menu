@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""venus-power-menu: large touch-friendly power dialog for Venus Linux.
+
+Opened by venus-powerkey on a long power-button press. Provides three
+large buttons (restart, shut down, cancel) instead of GNOME's small
+session dialog which only offers "Power Off" and "Cancel".
+"""
+import subprocess
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Gdk', '4.0')
+from gi.repository import Gdk, Gtk  # noqa: E402
+
+CSS = """
+window.venus-power-window {
+    background-color: #1c1c1c;
+}
+.main-box {
+    padding: 40px 36px 36px 36px;
+}
+.title-label {
+    font-size: 30pt;
+    font-weight: 800;
+    color: #ffffff;
+}
+.subtitle-label {
+    font-size: 12pt;
+    color: #b5b5b5;
+}
+.power-btn {
+    min-height: 108px;
+    border-radius: 26px;
+    border: none;
+    padding: 0;
+}
+.power-btn label {
+    font-size: 22pt;
+    font-weight: 700;
+}
+.btn-restart {
+    background-color: #2d7ef7;
+    color: #ffffff;
+}
+.btn-restart:hover {
+    background-color: #4b93ff;
+}
+.btn-shutdown {
+    background-color: #d4353f;
+    color: #ffffff;
+}
+.btn-shutdown:hover {
+    background-color: #eb4b55;
+}
+.btn-cancel {
+    background-color: #3a3a3a;
+    color: #ffffff;
+}
+.btn-cancel:hover {
+    background-color: #505050;
+}
+.error-label {
+    color: #ff8a8a;
+    font-size: 11pt;
+}
+"""
+
+
+class PowerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Power')
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_default_size(620, 640)
+        self.set_size_request(580, 600)
+        self.add_css_class('venus-power-window')
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.add_css_class('main-box')
+        root.set_spacing(22)
+        self.set_child(root)
+
+        title = Gtk.Label(label='电源选项')
+        title.add_css_class('title-label')
+        title.set_halign(Gtk.Align.START)
+        root.append(title)
+
+        subtitle = Gtk.Label(label='请选择要执行的操作')
+        subtitle.add_css_class('subtitle-label')
+        subtitle.set_halign(Gtk.Align.START)
+        subtitle.set_margin_bottom(6)
+        root.append(subtitle)
+
+        root.append(self._make_button('重启', 'btn-restart', self._on_restart))
+        root.append(self._make_button('关机', 'btn-shutdown', self._on_shutdown))
+
+        cancel = Gtk.Button(label='取消')
+        cancel.add_css_class('power-btn')
+        cancel.add_css_class('btn-cancel')
+        cancel.connect('clicked', lambda _b: self.close())
+        root.append(cancel)
+
+        self._status = Gtk.Label(label='')
+        self._status.add_css_class('error-label')
+        self._status.set_visible(False)
+        root.append(self._status)
+
+        key = Gtk.EventControllerKey()
+        key.connect('key-pressed', self._on_key_pressed)
+        self.add_controller(key)
+
+    @staticmethod
+    def _make_button(text, css_class, callback):
+        button = Gtk.Button(label=text)
+        button.add_css_class('power-btn')
+        button.add_css_class(css_class)
+        button.connect('clicked', callback)
+        return button
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+    def _run_systemctl(self, verb):
+        try:
+            subprocess.Popen(
+                ['sudo', '-n', '/usr/bin/systemctl', verb],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.close()
+        except Exception as e:  # noqa: BLE001
+            self._status.set_text(f'执行失败: {e}')
+            self._status.set_visible(True)
+
+    def _on_shutdown(self, _button):
+        self._run_systemctl('poweroff')
+
+    def _on_restart(self, _button):
+        self._run_systemctl('reboot')
+
+
+class PowerMenuApplication(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='org.venus.PowerMenu')
+        self._window = None
+        self._css_loaded = False
+
+    def do_activate(self):
+        if not self._css_loaded:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS.encode('utf-8'))
+            display = Gdk.Display.get_default()
+            if display is not None:
+                Gtk.StyleContext.add_provider_for_display(
+                    display, provider,
+                    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self._css_loaded = True
+
+        if self._window is None:
+            self._window = PowerWindow(self)
+            self._window.connect('close-request', self._on_window_closed)
+        self._window.present()
+
+    def _on_window_closed(self, _window):
+        self._window = None
+        return False
+
+
+def main():
+    app = PowerMenuApplication()
+    return app.run(None)
+
+
+if __name__ == '__main__':
+    main()
